@@ -208,6 +208,13 @@ class PtpClient(
             connection?.close()
         } catch (_: Exception) {}
         connection = null
+        // ★自愈重试关键：清空端点/接口引用，确保 open() 重新枚举时拿到全新对象，
+        // 避免复用上一次 stall 状态下拿到的端点。
+        usbInterface = null
+        epIn = null
+        epOut = null
+        epInterrupt = null
+        tid = 0
     }
 
     // ---- 容器收发 ----
@@ -223,8 +230,12 @@ class PtpClient(
         var off = 0
         while (off < data.size) {
             val want = minOf(data.size - off, 16384)
+            val t0 = System.currentTimeMillis()
             val n = conn.bulkTransfer(out, data, off, want, timeoutMs)
-            if (n <= 0) throw PtpException("bulkTransfer OUT 失败($n) @ $what")
+            val dt = System.currentTimeMillis() - t0
+            // 诊断：区分「立即 -1」(端点 STALL) 与「10秒 -1」(设备不响应/供电或不就绪)
+            log("    bulk OUT @$what 请求${want}B 实写${n}B 耗时${dt}ms")
+            if (n <= 0) throw PtpException("bulkTransfer OUT 失败($n) @ $what（${dt}ms）")
             off += n
         }
     }
