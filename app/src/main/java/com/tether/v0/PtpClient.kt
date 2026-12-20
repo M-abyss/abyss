@@ -230,7 +230,7 @@ class PtpClient(
             // bRequest=0x03, wValue=0x00 (ENDPOINT_HALT), wIndex=端点地址, wLength=0
             // bmRequestType=0x02 (OUT | Standard | Endpoint), bRequest=0x03 (SET_FEATURE),
             // wValue=0x00 (ENDPOINT_HALT), wIndex=端点地址, wLength=0 (空 buffer)
-            val ret = conn.controlTransfer(0x02, 0x03, 0x00, ep.address, ByteArray(0), 3000)
+            val ret = conn.controlTransfer(0x02, 0x03, 0x00, ep.address, ByteArray(0), 0, 3000)
             log("  ⟳ clearHalt($tag, 0x%02X) controlTransfer=%d".format(ep.address, ret))
         } catch (e: Exception) {
             log("  ⟳ clearHalt($tag) 异常: ${e.message}")
