@@ -1,5 +1,6 @@
 package com.tether.v0
 
+import android.hardware.usb.UsbConfiguration
 import android.hardware.usb.UsbConstants
 import android.hardware.usb.UsbDevice
 import android.hardware.usb.UsbDeviceConnection
@@ -131,14 +132,14 @@ class PtpClient(
         // 关键修复：遍历【所有配置】找含 Still Image Capture (class 6) 接口的配置。
         // 旧实现用 device.getInterface()（扁平化所有配置的接口），可能选到未激活配置里的接口，
         // 导致 bulkTransfer OUT 超时返回 -1。桌面版 ptp_core.py 显式 set_configuration，这里对齐。
-        var targetConfigId = -1
+        var targetConfig: UsbConfiguration? = null
         var iface: UsbInterface? = null
         for (ci in 0 until device.configurationCount) {
             val cfg = device.getConfiguration(ci)
             for (ii in 0 until cfg.interfaceCount) {
                 val candidate = cfg.getInterface(ii)
                 if (candidate.interfaceClass == UsbConstants.USB_CLASS_STILL_IMAGE) {
-                    targetConfigId = cfg.id
+                    targetConfig = cfg
                     iface = candidate
                     break
                 }
@@ -159,7 +160,7 @@ class PtpClient(
                         if (ep.direction == UsbConstants.USB_DIR_OUT) hasOut = true
                     }
                     if (hasIn && hasOut) {
-                        targetConfigId = cfg.id
+                        targetConfig = cfg
                         iface = candidate
                         break
                     }
@@ -175,9 +176,9 @@ class PtpClient(
 
         // 对齐桌面端 set_configuration：确保激活的是含 PTP 接口的配置（根因修复）。
         // 注意：setConfiguration 会重置已声明接口，所以必须在 claimInterface 之前调用。
-        if (targetConfigId >= 0) {
-            val ok = conn.setConfiguration(targetConfigId)
-            log("setConfiguration($targetConfigId)=$ok")
+        if (targetConfig != null) {
+            val ok = conn.setConfiguration(targetConfig)
+            log("setConfiguration(id=${targetConfig!!.id})=$ok")
         }
 
         for (j in 0 until iface.endpointCount) {
