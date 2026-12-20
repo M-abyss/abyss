@@ -251,6 +251,19 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun runFlow(doShutter: Boolean, doDownload: Boolean) {
+        // 按钮点击路径整体兜底：任何异常都显示成结论，绝不闪退
+        try {
+            runFlowInner(doShutter, doDownload)
+        } catch (e: Throwable) {
+            log("✗ 启动验证异常: ${e.javaClass.simpleName}: ${e.message}")
+            conclusion.value = Conclusion(
+                Level.FAIL, "启动验证失败：${e.javaClass.simpleName}",
+                "${e.message ?: "未知错误"}\n请把日志导出发回分析。"
+            )
+        }
+    }
+
+    private fun runFlowInner(doShutter: Boolean, doDownload: Boolean) {
         if (busy.value) return
         // 已在等待授权时重复点击：更新用户意图即可，不重复弹权限请求
         if (awaitingPermission) {
@@ -266,9 +279,15 @@ class MainActivity : ComponentActivity() {
             )
             return
         }
-        val device = nikon.first()
+        val device: UsbDevice = nikon.first()
         val flow = PendingFlow(doShutter, doDownload)
-        if (!usbManager.hasPermission(device)) {
+        val granted = try {
+            usbManager.hasPermission(device)
+        } catch (e: Throwable) {
+            log("✗ 检查权限异常: ${e.message}")
+            false
+        }
+        if (!granted) {
             requestPermission(device, flow)
             conclusion.value = Conclusion(
                 Level.WARN, "正在等待 USB 授权",
@@ -299,11 +318,20 @@ class MainActivity : ComponentActivity() {
         }
 
         lifecycleScope.launch {
-            val result = withContext(Dispatchers.IO) {
-                executeFlow(device, doShutter, doDownload)
+            try {
+                val result = withContext(Dispatchers.IO) {
+                    executeFlow(device, doShutter, doDownload)
+                }
+                conclusion.value = result
+            } catch (e: Throwable) {
+                log("✗ 流程异常: ${e.javaClass.simpleName}: ${e.message}")
+                conclusion.value = Conclusion(
+                    Level.FAIL, "验证流程异常：${e.javaClass.simpleName}",
+                    "${e.message ?: "未知错误"}\n请把日志导出发回分析。"
+                )
+            } finally {
+                busy.value = false
             }
-            conclusion.value = result
-            busy.value = false
         }
     }
 
