@@ -225,8 +225,14 @@ class PtpClient(
     private fun clearStall(conn: UsbDeviceConnection, ep: UsbEndpoint?, tag: String) {
         if (ep == null) return
         try {
-            val ok = conn.clearHalt(ep)
-            log("  ⟳ clearHalt($tag, 0x%02X)=$ok".format(ep.address))
+            // clearHalt() 是 Android 隐藏 API，编译不可用；改用标准 USB 控制传输：
+            // SET_FEATURE(ENDPOINT_HALT) —— bmRequestType=0x02 (OUT|Standard|Endpoint),
+            // bRequest=0x03, wValue=0x00 (ENDPOINT_HALT), wIndex=端点地址, wLength=0
+            val bmRequestType = UsbConstants.USB_DIR_OUT or
+                UsbConstants.USB_TYPE_STANDARD or
+                UsbConstants.USB_RECIP_ENDPOINT
+            val ret = conn.controlTransfer(bmRequestType, 0x03, 0x00, ep.address, 0, null, 0, 3000)
+            log("  ⟳ clearHalt($tag, 0x%02X) controlTransfer=%d".format(ep.address, ret))
         } catch (e: Exception) {
             log("  ⟳ clearHalt($tag) 异常: ${e.message}")
         }
