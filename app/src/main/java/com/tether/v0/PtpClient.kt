@@ -54,6 +54,44 @@ class PtpClient(
 
         const val RESP_OK = 0x2001
         const val EVENT_OBJECT_ADDED = 0x4002
+
+        fun opName(op: Int) = when (op) {
+            OC_GET_DEVICE_INFO -> "GetDeviceInfo"
+            OC_OPEN_SESSION -> "OpenSession"
+            OC_CLOSE_SESSION -> "CloseSession"
+            OC_GET_OBJECT_HANDLES -> "GetObjectHandles"
+            OC_GET_OBJECT_INFO -> "GetObjectInfo"
+            OC_GET_OBJECT -> "GetObject"
+            OC_INITIATE_CAPTURE -> "InitiateCapture"
+            OC_NIKON_CHANGE_APPLICATION_MODE -> "Nikon.ChangeApplicationMode"
+            OC_NIKON_CHANGE_CAMERA_MODE -> "Nikon.ChangeCameraMode"
+            OC_NIKON_DEVICE_READY -> "Nikon.DeviceReady"
+            OC_NIKON_GET_VENDOR_STORAGE_IDS -> "Nikon.GetVendorStorageIDs"
+            OC_NIKON_INITIATE_CAPTURE_REC_IN_MEDIA -> "Nikon.InitiateCaptureRecInMedia"
+            else -> "0x%04X".format(op)
+        }
+
+        fun respName(code: Int) = when (code) {
+            0x2001 -> "OK"
+            0x2002 -> "GeneralError"
+            0x2003 -> "SessionNotOpen"
+            0x2005 -> "OperationNotSupported"
+            0x2006 -> "ParameterNotSupported"
+            0x200F -> "AccessDenied"   // 尼康 Z50 II 用 0x200F（非标准 0x2013）
+            0x2013 -> "AccessDenied"
+            0x2019 -> "DeviceBusy"
+            0x201D -> "InvalidParameter"
+            0x201E -> "SessionAlreadyOpen"
+            else -> "0x%04X".format(code)
+        }
+
+        fun findNikonDevices(manager: UsbManager): List<UsbDevice> {
+            val list = mutableListOf<UsbDevice>()
+            for (device in manager.deviceList.values) {
+                if (device.vendorId == 0x04B0) list.add(device) // Nikon
+            }
+            return list
+        }
     }
 
     class PtpException(message: String) : Exception(message)
@@ -391,43 +429,4 @@ class PtpClient(
         return ObjectInfo(format, size, width, height, filename)
     }
 
-    companion object {
-        fun opName(op: Int) = when (op) {
-            OC_GET_DEVICE_INFO -> "GetDeviceInfo"
-            OC_OPEN_SESSION -> "OpenSession"
-            OC_CLOSE_SESSION -> "CloseSession"
-            OC_GET_OBJECT_HANDLES -> "GetObjectHandles"
-            OC_GET_OBJECT_INFO -> "GetObjectInfo"
-            OC_GET_OBJECT -> "GetObject"
-            OC_INITIATE_CAPTURE -> "InitiateCapture"
-            OC_NIKON_CHANGE_APPLICATION_MODE -> "Nikon.ChangeApplicationMode"
-            OC_NIKON_CHANGE_CAMERA_MODE -> "Nikon.ChangeCameraMode"
-            OC_NIKON_DEVICE_READY -> "Nikon.DeviceReady"
-            OC_NIKON_GET_VENDOR_STORAGE_IDS -> "Nikon.GetVendorStorageIDs"
-            OC_NIKON_INITIATE_CAPTURE_REC_IN_MEDIA -> "Nikon.InitiateCaptureRecInMedia"
-            else -> "0x%04X".format(op)
-        }
-
-        fun respName(code: Int) = when (code) {
-            0x2001 -> "OK"
-            0x2002 -> "GeneralError"
-            0x2003 -> "SessionNotOpen"
-            0x2005 -> "OperationNotSupported"
-            0x2006 -> "ParameterNotSupported"
-            0x200F -> "AccessDenied"   // 尼康 Z50 II 用 0x200F（非标准 0x2013）
-            0x2013 -> "AccessDenied"
-            0x2019 -> "DeviceBusy"
-            0x201D -> "InvalidParameter"
-            0x201E -> "SessionAlreadyOpen"
-            else -> "0x%04X".format(code)
-        }
-
-        fun findNikonDevices(manager: UsbManager): List<UsbDevice> {
-            val list = mutableListOf<UsbDevice>()
-            for (device in manager.deviceList.values) {
-                if (device.vendorId == 0x04B0) list.add(device) // Nikon
-            }
-            return list
-        }
-    }
 }
