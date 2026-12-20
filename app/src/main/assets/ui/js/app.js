@@ -73,7 +73,7 @@ function closeModal() { $('#modal').classList.remove('is-on'); $('#sheet-mask').
 $('#sheet-mask').onclick = closeModal;
 
 function fmtVal(p, v) {
-  if (p.unit === 'EV') return (v >= 0 ? '+' : '') + v.toFixed(2);
+  if (p.unit === 'EV') return v === 0 ? '0' : (v > 0 ? '+' : '') + v.toFixed(2);
   return (v > 0 ? '+' : '') + Math.round(v);
 }
 
