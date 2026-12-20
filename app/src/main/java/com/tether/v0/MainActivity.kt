@@ -341,29 +341,52 @@ class MainActivity : ComponentActivity() {
         val client = PtpClient(usbManager, device, ::log)
         var info: PtpClient.DeviceInfo? = null
         try {
-            // ① 连接
+            // ①② 连接 + 设备信息（带自愈重试）
+            // 现象：同一份代码有时首笔 GetDeviceInfo 成功、有时立即 -1/超时，属间歇性 USB 状态问题。
+            // 对策：失败则完全 close + 延时 + 重新 open，重建干净的 USB 会话（最多3次）。
             updateStep(0, "进行中")
-            client.open()
-            updateStep(0, "完成", "USB + PTP 接口已打开")
-            log("✓ 连接成功")
-
-            // ② 设备信息
             updateStep(1, "进行中")
-            val (txInfo, devInfo) = client.getDeviceInfo()
-            info = devInfo
-            if (txInfo.ok) {
-                updateStep(1, "完成", "${devInfo.manufacturer} ${devInfo.model} · ${devInfo.operations.size} 项操作")
-                log("型号: ${devInfo.model} / 版本 ${devInfo.deviceVersion} / SN ${devInfo.serialNumber}")
-                log("关键命令: 0x9435=${devInfo.supports(PtpClient.OC_NIKON_CHANGE_APPLICATION_MODE)}, " +
-                    "0x9207=${devInfo.supports(PtpClient.OC_NIKON_INITIATE_CAPTURE_REC_IN_MEDIA)}, " +
-                    "0x100E=${devInfo.supports(PtpClient.OC_INITIATE_CAPTURE)}")
-            } else {
-                updateStep(1, "失败", txInfo.error ?: txInfo.responseName)
+            var txInfo: PtpClient.Transaction? = null
+            var devInfo: PtpClient.DeviceInfo? = null
+            var lastErr = ""
+            for (attempt in 1..3) {
+                try {
+                    if (attempt > 1) {
+                        log("⟳ 自愈重试第 $attempt 次：关闭连接、延时 1s 后重新枚举...")
+                        client.close()
+                        Thread.sleep(1000)
+                    }
+                    client.open()
+                    if (attempt == 1) {
+                        updateStep(0, "完成", "USB + PTP 接口已打开")
+                        log("✓ 连接成功")
+                    }
+                    val (t, d) = client.getDeviceInfo()
+                    if (t.ok) {
+                        txInfo = t
+                        devInfo = d
+                        info = d
+                        break
+                    }
+                    lastErr = t.error ?: t.responseName
+                    log("· 第 $attempt 次 GetDeviceInfo 失败: $lastErr")
+                } catch (e: Exception) {
+                    lastErr = "${e.javaClass.simpleName}: ${e.message}"
+                    log("· 第 $attempt 次连接异常: $lastErr")
+                }
+            }
+            if (txInfo == null || !txInfo.ok || devInfo == null) {
+                updateStep(1, "失败", lastErr)
                 return Conclusion(
-                    Level.FAIL, "PTP 握手失败",
-                    "USB 通了但 GetDeviceInfo 失败。确认相机 USB 模式为 MTP/PTP；换原装数据线；必要时换带供电的 USB Hub。"
+                    Level.FAIL, "PTP 握手失败（重试3次）",
+                    "USB 能枚举但相机不响应 GetDeviceInfo（$lastErr）。这是间歇性底层问题：请换原装数据线、确保 OTG 供电充足（换带供电 Hub），并在导出日志中查看 bulk OUT 耗时（约10s=设备不就绪，约0ms=端点STALL）。"
                 )
             }
+            updateStep(1, "完成", "${devInfo!!.manufacturer} ${devInfo.model} · ${devInfo.operations.size} 项操作")
+            log("型号: ${devInfo.model} / 版本 ${devInfo.deviceVersion} / SN ${devInfo.serialNumber}")
+            log("关键命令: 0x9435=${devInfo.supports(PtpClient.OC_NIKON_CHANGE_APPLICATION_MODE)}, " +
+                "0x9207=${devInfo.supports(PtpClient.OC_NIKON_INITIATE_CAPTURE_REC_IN_MEDIA)}, " +
+                "0x100E=${devInfo.supports(PtpClient.OC_INITIATE_CAPTURE)}")
 
             // 打开会话
             val txOpen = client.openSession()
