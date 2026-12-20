@@ -195,8 +195,9 @@ class PtpClient(
         if (epIn == null || epOut == null) throw PtpException("缺少 bulk IN/OUT 端点")
         if (!conn.claimInterface(iface, true)) throw PtpException("claimInterface 失败")
         usbInterface = iface
-        log("接口 ${iface.id} class=0x%02X, bulk IN=0x%02X OUT=0x%02X".format(
-            iface.interfaceClass, epIn!!.address, epOut!!.address))
+        log("接口 ${iface.id} class=0x%02X, bulk IN=0x%02X OUT=0x%02X, INT IN=%s".format(
+            iface.interfaceClass, epIn!!.address, epOut!!.address,
+            if (epInterrupt != null) "0x%02X".format(epInterrupt!!.address) else "无"))
     }
 
     fun close() {
@@ -308,42 +309,57 @@ class PtpClient(
         p.forEach { cmd.putInt(it) }
 
         val result = Transaction(opcode, label, null, "", false, null, null)
-        try {
-            log("→ $label(${p.joinToString { "0x%X".format(it) }}) tid=$txId")
-            writeRaw(cmd.array(), label)
-            if (dataOut != null) {
-                val dc = ByteBuffer.allocate(12 + dataOut.size).order(ByteOrder.LITTLE_ENDIAN)
-                dc.putInt(12 + dataOut.size); dc.putShort(TYPE_DATA.toShort())
-                dc.putShort(opcode.toShort()); dc.putInt(txId); dc.put(dataOut)
-                writeRaw(dc.array(), "$label 数据")
-            }
+        var lastError: String? = null
+        // ★本次改动：事务内部做 2 次尝试。第 2 次前先读走中断端点事件再重发命令。
+        // 依据 11:47 日志：失败路径从没读过中断端点，而桌面端每笔事务都读 → 稳定。
+        for (attempt in 1..2) {
+            try {
+                if (attempt > 1) {
+                    log("  ⟳ $label 第 2 次尝试：先读走中断事件(0x83)后重发命令...")
+                    pollInterruptEvents()
+                    Thread.sleep(200)
+                }
+                log("→ $label(${p.joinToString { "0x%X".format(it) }}) tid=$txId")
+                writeRaw(cmd.array(), label)
+                if (dataOut != null) {
+                    val dc = ByteBuffer.allocate(12 + dataOut.size).order(ByteOrder.LITTLE_ENDIAN)
+                    dc.putInt(12 + dataOut.size); dc.putShort(TYPE_DATA.toShort())
+                    dc.putShort(opcode.toShort()); dc.putInt(txId); dc.put(dataOut)
+                    writeRaw(dc.array(), "$label 数据")
+                }
 
-            var data: ByteArray? = null
-            var response: Int? = null
-            for (i in 0 until 8) {
-                val c = readContainer(label)
-                when (c.type) {
-                    TYPE_EVENT -> {
-                        events.add(c.code to c.payload)
-                        log("  ← 事件 0x%04X".format(c.code))
+                var data: ByteArray? = null
+                var response: Int? = null
+                for (i in 0 until 8) {
+                    val c = readContainer(label)
+                    when (c.type) {
+                        TYPE_EVENT -> {
+                            events.add(c.code to c.payload)
+                            log("  ← 事件 0x%04X".format(c.code))
+                        }
+                        TYPE_DATA -> data = c.payload
+                        TYPE_RESPONSE -> { response = c.code; break }
                     }
-                    TYPE_DATA -> data = c.payload
-                    TYPE_RESPONSE -> { response = c.code; break }
+                }
+                if (response == null) throw PtpException("未收到响应容器")
+
+                val ok = response == RESP_OK
+                // 事务成功后也读走中断端点事件，防止堆积影响下一笔。
+                pollInterruptEvents()
+                return Transaction(opcode, label, response, respName(response!!), ok, data, null).also {
+                    log("← $label: ${respName(response)}")
+                }
+            } catch (e: Exception) {
+                lastError = e.message
+                log("✗ $label 第 $attempt 次失败: ${e.message}")
+                // 失败后立刻尝试读走中断端点（这是上一版完全缺失的路径）
+                if (attempt == 1) {
+                    log("  · 失败后立即 drain 中断端点 0x83...")
+                    pollInterruptEvents()
                 }
             }
-            if (response == null) throw PtpException("未收到响应容器")
-
-            val ok = response == RESP_OK
-            // 对齐桌面端：事务成功后读走中断端点的相机事件，避免事件堆积触发 bulk IN STALL
-            // （本次真机日志的核心症状：命令写出成功、但 IN 读不到响应）。
-            pollInterruptEvents()
-            return Transaction(opcode, label, response, respName(response!!), ok, data, null).also {
-                log("← $label: ${respName(response)}")
-            }
-        } catch (e: Exception) {
-            log("✗ $label 失败: ${e.message}")
-            return result.copy(responseName = "ERROR", error = e.message ?: "未知错误")
         }
+        return result.copy(responseName = "ERROR", error = lastError ?: "未知错误")
     }
 
     // ---- 高层操作 ----
