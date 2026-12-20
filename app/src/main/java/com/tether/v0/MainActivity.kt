@@ -235,14 +235,11 @@ class MainActivity : ComponentActivity() {
             pendingDevice = device
             pendingFlow = flow
             awaitingPermission = true
-            val flags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE
-            } else {
-                PendingIntent.FLAG_UPDATE_CURRENT
-            }
-            val pi = PendingIntent.getBroadcast(
-                this, 0, Intent(ACTION_USB_PERMISSION), flags
-            )
+            // Android 14 (targetSdk 34+) 禁止用「隐式 Intent + FLAG_MUTABLE」创建 PendingIntent，
+            // 会抛 IllegalArgumentException 导致授权弹窗无法弹出。改用 setPackage 显式 Intent + FLAG_IMMUTABLE。
+            val intent = Intent(ACTION_USB_PERMISSION).setPackage(packageName)
+            val flags = PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            val pi = PendingIntent.getBroadcast(this, 0, intent, flags)
             usbManager.requestPermission(device, pi)
             log("已请求 USB 权限 → 若未弹窗，请下拉通知栏查找（OriginOS 特性）")
             log("授权后自动续跑「${flow.label}」，无需再次点击")
@@ -256,6 +253,10 @@ class MainActivity : ComponentActivity() {
             runFlowInner(doShutter, doDownload)
         } catch (e: Throwable) {
             log("✗ 启动验证异常: ${e.javaClass.simpleName}: ${e.message}")
+            // 异常可能发生在设置 awaitingPermission 之后，重置以免卡在「等待授权」
+            awaitingPermission = false
+            pendingFlow = null
+            busy.value = false
             conclusion.value = Conclusion(
                 Level.FAIL, "启动验证失败：${e.javaClass.simpleName}",
                 "${e.message ?: "未知错误"}\n请把日志导出发回分析。"
