@@ -30,7 +30,12 @@ const S = {
   liq: { mode: 'push', size: 60, strength: 0.6 },
   preset: { id: null, k: 1, theme: '全部' },
   filter: { id: 'none', k: 1 },
-  border: { enabled: false, size: 6, color: '#ffffff', style: 'solid' }
+  border: { enabled: false, size: 6, color: '#ffffff', style: 'solid' },
+  hslAxis: 'hue',            // HSL 子标签：色相/饱和度/明度
+  histCh: 'rgb',             // 直方图通道
+  mode: 'image',             // 图像 / 精修
+  rail: 'tool',
+  showMask: false
 };
 
 const $ = (s, r) => (r || document).querySelector(s);
@@ -181,6 +186,9 @@ function openEditor() {
   S.view = 'editor';
   if (!S.layers.length) addLayer('基础调整', false);
   renderTabs(); renderDock(); renderPanel();
+  renderRibbon(); renderRail(); renderHistTabs(); renderFilm();
+  const pn = $('#proj-name');
+  if (pn) pn.textContent = S.img ? (S.img.name || '未命名') : '未载入照片';
   fitAndRender();
 }
 function backHome() {
@@ -242,46 +250,71 @@ function renderPanel() {
 }
 
 function panelHead(p, icon, title, sub, onReset) {
-  const h = el('div', 'panel-head',
-    `<div class="panel-ico">${icon}</div>
-     <div><div class="panel-title">${title}</div><div class="panel-sub">${sub}</div></div>`);
-  if (onReset) {
-    const r = el('button', 'panel-reset', `${ICON.reset}重置`);
-    r.onclick = () => { onReset(); pushHistory(); requestRender(); renderPanel(); };
-    h.appendChild(r);
+  return section(p, title, { reset: onReset, sub: sub });
+}
+
+/** 像素蛋糕式可折叠分区，返回 body 容器 */
+function section(p, title, opt = {}) {
+  const sec = el('div', 'sec' + (opt.collapsed ? ' is-collapsed' : ''));
+  const head = el('button', 'sec-head',
+    `<svg class="sec-chev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 9l6 6 6-6"/></svg>
+     <span class="sec-title">${title}</span>`);
+  if (opt.reset) {
+    const r = el('span', 'sec-reset', `${ICON.reset}重置`);
+    r.onclick = e => { e.stopPropagation(); opt.reset(); pushHistory(); requestRender(); renderPanel(); };
+    head.appendChild(r);
   }
-  p.appendChild(h);
+  const body = el('div', 'sec-body');
+  if (opt.sub) body.appendChild(el('div', 'sec-label', opt.sub));
+  head.onclick = () => sec.classList.toggle('is-collapsed');
+  sec.appendChild(head);
+  sec.appendChild(body);
+  p.appendChild(sec);
+  return body;
 }
 
 /* 通用滑杆：get/set 抽象，可绑任意数值 */
 function addSlider(p, def, get, set, onDone) {
   const wrap = el('div', 'param');
-  const head = el('div', 'param-head',
-    `<span class="param-name">${def.label}</span><span class="param-val"></span>`);
-  wrap.appendChild(head);
+  wrap.appendChild(el('span', 'param-name', def.label));
   const sl = el('div', 'slider', `<div class="slider-track ${def.track || ''}"></div><div class="slider-thumb"></div>`);
   wrap.appendChild(sl);
+  const valEl = el('input', 'param-val');
+  valEl.type = 'text';
+  valEl.inputMode = 'decimal';
+  wrap.appendChild(valEl);
   p.appendChild(wrap);
 
+  const track = $('.slider-track', sl);
+  if (def.trackStyle) track.style.background = def.trackStyle;
   const fill = el('div', 'slider-fill');
   sl.insertBefore(fill, sl.lastChild);
   if (def.track && def.track !== 'tr-gray') fill.style.background = 'transparent';
-  const thumb = $('.slider-thumb', sl), valEl = $('.param-val', head);
+  const thumb = $('.slider-thumb', sl);
 
+  const fmt = v => (def.fmt ? def.fmt(v) : fmtVal(def, v));
   const paint = v => {
     const t = (v - def.min) / (def.max - def.min);
     thumb.style.left = (t * 100) + '%';
     fill.style.width = (t * 100) + '%';
-    valEl.textContent = def.fmt ? def.fmt(v) : fmtVal(def, v);
+    if (document.activeElement !== valEl) valEl.value = fmt(v);
   };
   paint(get());
+
+  valEl.addEventListener('change', () => {
+    let v = parseFloat(valEl.value);
+    if (isNaN(v)) { paint(get()); return; }
+    v = clamp(Math.round(v / def.step) * def.step, def.min, def.max);
+    set(v); paint(v); requestRender();
+    onDone ? onDone() : pushHistory();
+  });
+  valEl.addEventListener('keydown', e => { if (e.key === 'Enter') valEl.blur(); });
 
   let startX = 0, startV = 0, moved = false;
   const onMove = e => {
     const rect = sl.getBoundingClientRect();
     let v = startV + ((e.clientX - startX) / rect.width) * (def.max - def.min);
-    v = Math.round(v / def.step) * def.step;
-    v = clamp(v, def.min, def.max);
+    v = clamp(Math.round(v / def.step) * def.step, def.min, def.max);
     if (v !== get()) { set(v); paint(v); requestRender(); moved = true; }
   };
   const onUp = () => {
@@ -324,7 +357,7 @@ function chip(label, on, onClick, icon) {
 
 /* ---------- 光影 ---------- */
 function panelLight(p) {
-  panelHead(p, ICON.sun, '光影', '曝光 · 对比 · 高光 · 阴影', () => {
+  p = panelHead(p, ICON.sun, '光影', '曝光 · 对比 · 高光 · 阴影', () => {
     const a = adjust();
     ['exposure', 'contrast', 'highlights', 'shadows', 'whites', 'blacks'].forEach(k => a[k] = PARAM[k].def);
   });
@@ -334,7 +367,7 @@ function panelLight(p) {
 /* ---------- 色彩 / 白平衡 ---------- */
 function panelColor(p) {
   const a = adjust();
-  panelHead(p, ICON.wb, '白平衡', '自动、吸管或预设', () => {
+  p = panelHead(p, ICON.wb, '白平衡', '自动、吸管或预设', () => {
     a.temp = 0; a.tint = 0; a.wbPreset = null;
   });
   chipRow(p, [
@@ -354,36 +387,49 @@ function panelColor(p) {
 /* ---------- HSL ---------- */
 function panelHSL(p) {
   const a = adjust();
-  panelHead(p, ICON.hsl, 'HSL 调整', '八通道 · 肤色', () => {
+  p = panelHead(p, ICON.hsl, 'HSL 调整', '八通道 · 肤色', () => {
     HSL_CHANNELS.forEach(c => a.hsl[c.id] = { hue: 0, sat: 0, lum: 0 });
   });
+
   const skinBtn = chip('肤色保护', a.skinProtect, () => {
     a.skinProtect = !a.skinProtect; pushHistory(); renderPanel(); requestRender();
   }, 'person');
   if (a.skinProtect) skinBtn.classList.add('is-accent');
-  chipRow(p, [skinBtn]);
   chipRow(p, [
+    skinBtn,
     chip('吸管', S.tool === 'eyedropper', () => {
       setTool(S.tool === 'eyedropper' ? null : 'eyedropper'); renderPanel();
       toast(S.tool ? '在照片上点一下选中该色通道' : '已取消');
-    }, 'eyedrop'),
-    ...HSL_CHANNELS.map(c => {
-      const b = chip(c.label, a.hslChannel === c.id, () => { a.hslChannel = c.id; renderPanel(); });
-      b.insertAdjacentHTML('afterbegin', `<span class="chip-dot" style="background:${c.color}"></span>`);
-      return b;
-    })
+    }, 'eyedrop')
   ]);
 
-  const cur = a.hsl[a.hslChannel];
-  HSL_AXES.forEach(ax => addSlider(p,
-    { label: ax.label, min: -100, max: 100, step: 1, track: ax.track },
-    () => cur[ax.id], v => { cur[ax.id] = v; }));
+  const st = el('div', 'subtabs');
+  HSL_AXES.forEach(ax => {
+    const b = el('button', 'subtab' + (S.hslAxis === ax.id ? ' is-on' : ''), ax.label);
+    b.onclick = () => { S.hslAxis = ax.id; renderPanel(); };
+    st.appendChild(b);
+  });
+  p.appendChild(st);
+
+  const axis = HSL_AXES.find(x => x.id === S.hslAxis) || HSL_AXES[0];
+  HSL_CHANNELS.forEach(c => {
+    const cur = a.hsl[c.id];
+    const grad = axis.id === 'hue'
+      ? `linear-gradient(90deg, ${c.color}, #b9b9c9 50%, ${c.color})`
+      : axis.id === 'sat'
+        ? `linear-gradient(90deg, #6b6f76, ${c.color})`
+        : `linear-gradient(90deg, #111, ${c.color} 60%, #fff)`;
+    addSlider(p,
+      { label: c.label, min: -100, max: 100, step: 1, trackStyle: grad },
+      () => cur[axis.id],
+      v => { cur[axis.id] = v; });
+  });
 }
 
 /* ---------- 曲线 ---------- */
 function panelCurve(p) {
   const a = adjust();
-  panelHead(p, ICON.curve, '曲线', 'RGB · 单通道', () => {
+  p = panelHead(p, ICON.curve, '曲线', 'RGB · 单通道', () => {
     a.curve = { rgb: [[0, 0], [1, 1]], r: [[0, 0], [1, 1]], g: [[0, 0], [1, 1]], b: [[0, 0], [1, 1]] };
   });
   chipRow(p, [['rgb', 'RGB'], ['r', '红'], ['g', '绿'], ['b', '蓝']].map(([id, label]) =>
@@ -476,14 +522,13 @@ const FILTERS = [
 
 function panelFilter(p) {
   const a = adjust();
-  panelHead(p, ICON.filter, '滤镜与预设', '一键风格 · 可继续微调', () => {
+  p = panelHead(p, ICON.filter, '滤镜与预设', '一键风格 · 可继续微调', () => {
     Object.assign(a, defaultAdjust());
     S.filter = { id: 'none', k: 1 };
     S.preset = { ...S.preset, id: null };
     Object.assign(S.skin, defaultSkin(), { enabled: false });
   });
 
-  p.appendChild(el('div', 'sec-label', '滤镜'));
   const grid = el('div', 'chip-grid');
   FILTERS.forEach(f => {
     const b = el('button', 'fchip' + (S.filter.id === f.id ? ' is-on' : ''),
@@ -498,9 +543,9 @@ function panelFilter(p) {
     v => { if (!S.filter.base) return; S.filter.k = v / 100; applyColorLayer(S.filter.base, S.filter.k); },
     () => { pushHistory(); });
 
-  p.appendChild(el('div', 'sec-label', '预设库 · ' + PRESETS.length + ' 套'));
+  const ps = section(p, '预设库 · ' + PRESETS.length + ' 套');
   const themes = ['全部', ...PRESET_TAGS.theme];
-  chipRow(p, themes.map(t => chip(t, S.preset.theme === t, () => { S.preset.theme = t; renderPanel(); })));
+  chipRow(ps, themes.map(t => chip(t, S.preset.theme === t, () => { S.preset.theme = t; renderPanel(); })));
 
   const list = PRESETS.filter(x => S.preset.theme === '全部' || x.theme === S.preset.theme);
   const cards = el('div', 'preset-grid');
@@ -513,9 +558,9 @@ function panelFilter(p) {
     c.onclick = () => applyPreset(pr.id);
     cards.appendChild(c);
   });
-  p.appendChild(cards);
+  ps.appendChild(cards);
 
-  addSlider(p, { label: '预设强度', min: 0, max: 150, step: 1, track: 'tr-gray' },
+  addSlider(ps, { label: '预设强度', min: 0, max: 150, step: 1, track: 'tr-gray' },
     () => Math.round(S.preset.k * 100),
     v => {
       const pr = presetById(S.preset.id);
@@ -584,7 +629,7 @@ function applyPreset(id) {
 /* ---------- 选区 / 蒙版 / 图层 ---------- */
 function panelSelect(p) {
   const L = layer();
-  panelHead(p, ICON.layers, '蒙版与图层', 'AI 选区 · 手动涂抹 · 图层栈', null);
+  p = panelHead(p, ICON.layers, '蒙版与图层', 'AI 选区 · 手动涂抹 · 图层栈', null);
 
   p.appendChild(el('div', 'sec-label', 'AI 智能选区'));
   chipRow(p, [['subject', '主体', 'person'], ['pet', '宠物', 'pet'], ['sky', '天空', 'sky'], ['plant', '绿植', 'leaf']]
@@ -625,7 +670,7 @@ function panelSelect(p) {
 
 /* ---------- 裁剪 ---------- */
 function panelCrop(p) {
-  panelHead(p, ICON.crop, '裁剪', '比例 · 旋转', () => { S.crop = null; setTool(null); requestRender(); });
+  p = panelHead(p, ICON.crop, '裁剪', '比例 · 旋转', () => { S.crop = null; setTool(null); requestRender(); });
   const ratios = [['free', '自由'], ['1', '1:1'], ['4/3', '4:3'], ['3/2', '3:2'], ['16/9', '16:9'], ['3/4', '3:4'], ['2/3', '2:3']];
   chipRow(p, ratios.map(([id, label]) => chip(label, (S.crop && S.crop.ratio) === id, () => {
     S.crop = { ratio: id }; setTool('crop'); renderPanel();
@@ -681,7 +726,7 @@ function panelMore(p) {
 
 /* ---------- 皮肤引擎 ---------- */
 function panelSkin(p) {
-  panelHead(p, ICON.skin, '皮肤引擎', '频率分离磨皮 · 肤色统一 · 提亮', () => {
+  p = panelHead(p, ICON.skin, '皮肤引擎', '频率分离磨皮 · 肤色统一 · 提亮', () => {
     Object.assign(S.skin, defaultSkin(), { enabled: false });
   });
   const sw = el('button', 'switch' + (S.skin.enabled ? ' is-on' : ''),
@@ -691,11 +736,13 @@ function panelSkin(p) {
 
   ['smooth', 'unify', 'brighten', 'radius', 'targetHue', 'targetSat'].forEach(k => {
     const d = SKIN_PARAM[k];
-    addSlider(p, d, () => S.skin[k], v => {
-      S.skin[k] = v;
-      if (k === 'targetSat') S.skin.targetSat = v / 100;
-      S.skin.enabled = true;
-    });
+    const isSat = k === 'targetSat';
+    addSlider(p, d,
+      () => (isSat ? Math.round(S.skin.targetSat * 100) : S.skin[k]),
+      v => {
+        if (isSat) S.skin.targetSat = v / 100; else S.skin[k] = v;
+        S.skin.enabled = true;
+      });
   });
 
   addSlider(p, { label: '细节保留', min: 0, max: 100, step: 1, track: 'tr-gray', fmt: v => Math.round(v) },
@@ -709,7 +756,7 @@ function panelSkin(p) {
 
 /* ---------- 液化 ---------- */
 function panelLiquify(p) {
-  panelHead(p, ICON.liquify, '液化', '推 · 拉 · 旋转 · 膨胀 · 收缩', () => { Liquify.reset(); });
+  p = panelHead(p, ICON.liquify, '液化', '推 · 拉 · 旋转 · 膨胀 · 收缩', () => { Liquify.reset(); });
   if (isPortraitPhone()) {
     p.appendChild(el('div', 'notice', '方案要求：手机竖屏隐藏液化，横屏或平板上可用。'));
   }
@@ -737,7 +784,7 @@ function ensureMaskless() { if (S.tool !== 'liquify') setTool('liquify'); }
 
 /* ---------- 祛瑕 ---------- */
 function panelHeal(p) {
-  panelHead(p, ICON.heal, '祛瑕', '点涂瑕疵 · 低频填充', () => {
+  p = panelHead(p, ICON.heal, '祛瑕', '点涂瑕疵 · 低频填充', () => {
     S.heal.mask = null; S.heal.key = null; Engine.setHealMask(null); setTool(null);
   });
   chipRow(p, [
@@ -755,7 +802,7 @@ function panelHeal(p) {
 
 /* ---------- 边框 ---------- */
 function panelBorder(p) {
-  panelHead(p, ICON.border, '边框', '纯色 · 留白 · 暗角', () => {
+  p = panelHead(p, ICON.border, '边框', '纯色 · 留白 · 暗角', () => {
     S.border = { enabled: false, size: 6, color: '#ffffff', style: 'solid' };
     applyBorderPreview();
   });
@@ -783,7 +830,7 @@ function panelBorder(p) {
 
 /* ---------- 联机拍摄 ---------- */
 function panelShoot(p) {
-  panelHead(p, ICON.camera, '联机拍摄', '遥控快门 · 拍后自动导入', null);
+  p = panelHead(p, ICON.camera, '联机拍摄', '遥控快门 · 拍后自动导入', null);
 
   chipRow(p, [
     chip(S.connected ? '✓ 已连接 ' + (S.deviceModel || '相机') : '连接相机', S.connected,
@@ -870,6 +917,7 @@ function doRender() {
   if (S.heal.mask) Engine.setHealMask(S.heal.mask);
   const visible = S.layers.filter(l => l.visible);
   Engine.render(visible.length ? visible : S.layers, engineOpt());
+  scheduleHistogram();
 }
 
 function fitAndRender() {
@@ -906,6 +954,9 @@ async function loadImageFromUrl(url, name) {
     addLayer('基础调整', false);
     syncHistoryButtons();
     $('#preview-hint').style.display = '';
+    renderFilm();
+    const pn = $('#proj-name');
+    if (pn) pn.textContent = S.img.name || '未命名';
     if (S.view !== 'editor') openEditor(); else { renderPanel(); fitAndRender(); }
     toast('已载入 ' + (name || ''), 1200);
   } catch (e) {
@@ -1454,6 +1505,198 @@ document.addEventListener('click', e => {
   else if (act === 'more') { S.dock = 'more'; S.sub = null; renderDock(); renderTabs(); renderPanel(); }
 });
 
+
+/* ==========================================================================
+   像素蛋糕式外围：左侧工具栏 / 右侧图标轨 / 直方图 / 胶片条 / 缩放与模式
+   ========================================================================== */
+const RIBBON = [
+  { id: 'fit',     label: '缩放', icon: 'select' },
+  { id: 'compare', label: '对比', icon: 'half'   },
+  { id: 'full',    label: '全屏', icon: 'more'   },
+  { id: 'pan',     label: '抓手', icon: 'brush'  },
+  { id: 'zoomIn',  label: '放大', icon: 'plus'   },
+  { id: 'liquify', label: '液化', icon: 'liquify'},
+  { id: 'more',    label: '更多', icon: 'layers' }
+];
+
+function renderRibbon() {
+  const box = $('#ribbon');
+  if (!box) return;
+  box.innerHTML = '';
+  RIBBON.forEach(r => {
+    const on = (r.id === 'compare' && S.compare) || (r.id === 'liquify' && S.dock === 'more' && S.sub === 'liquify');
+    const b = el('button', 'rb-item' + (on ? ' is-on' : ''), `${ICON[r.icon]}<span>${r.label}</span>`);
+    b.onclick = () => ribbonAct(r.id);
+    box.appendChild(b);
+  });
+}
+
+function ribbonAct(id) {
+  if (id === 'fit') { S.zoom = 1; S.panX = 0; S.panY = 0; S.applyTransform && S.applyTransform(); syncZoomUI(); }
+  else if (id === 'compare') { S.compare = !S.compare; requestRender(); }
+  else if (id === 'full') {
+    const el2 = document.documentElement;
+    if (document.fullscreenElement) document.exitFullscreen();
+    else if (el2.requestFullscreen) el2.requestFullscreen().catch(() => {});
+  }
+  else if (id === 'pan') { setTool(null); toast('放大后单指拖动可平移画面'); }
+  else if (id === 'zoomIn') { S.zoom = clamp(S.zoom * 1.25, 1, 8); S.applyTransform && S.applyTransform(); syncZoomUI(); }
+  else if (id === 'liquify') { S.dock = 'more'; S.sub = 'liquify'; setTool('liquify'); renderDock(); renderTabs(); renderPanel(); }
+  else if (id === 'more') { S.dock = 'more'; S.sub = null; renderDock(); renderTabs(); renderPanel(); }
+  renderRibbon();
+}
+
+function renderRail() {
+  const box = $('#rail');
+  if (!box) return;
+  const items = [
+    { id: 'tool',  label: '工具', icon: 'more'   },
+    { id: 'hist',  label: '历史', icon: 'reset'  },
+    { id: 'batch', label: '批量', icon: 'layers' },
+    { id: 'help',  label: '帮助', icon: 'star'   }
+  ];
+  box.innerHTML = '';
+  items.forEach(it => {
+    const b = el('button', 'rail-item' + (S.rail === it.id ? ' is-on' : ''), `${ICON[it.icon]}<span>${it.label}</span>`);
+    b.onclick = () => {
+      S.rail = it.id;
+      if (it.id === 'hist') toast(`可撤销 ${S.history.length} 步 / 可重做 ${S.future.length} 步`);
+      else if (it.id === 'batch') toast('批量处理将在下一版开放');
+      else if (it.id === 'help') modal('操作提示',
+        '· 双指/滚轮缩放，双击复位，长按对比原图\n· 顶部「图像 / 精修」快速切换调色与精修模块\n· 左侧工具栏：缩放 / 对比 / 全屏 / 抓手 / 放大 / 液化\n· 右侧面板：可折叠分区，滑杆右侧可直接输入数值');
+      renderRail();
+    };
+    box.appendChild(b);
+  });
+}
+
+/* ---------- 直方图 ---------- */
+const HIST_TABS = [['rgb', 'RGB'], ['lum', '亮度'], ['r', '红'], ['g', '绿'], ['b', '蓝']];
+
+function renderHistTabs() {
+  const box = $('#hist-tabs');
+  if (!box) return;
+  box.innerHTML = '';
+  HIST_TABS.forEach(([id, label]) => {
+    const b = el('button', 'hist-tab' + (S.histCh === id ? ' is-on' : ''), label);
+    b.onclick = () => { S.histCh = id; renderHistTabs(); drawHistogram(); };
+    box.appendChild(b);
+  });
+}
+
+let histTimer = null;
+function scheduleHistogram() {
+  if (histTimer) return;
+  histTimer = setTimeout(() => { histTimer = null; drawHistogram(); }, 120);
+}
+
+function drawHistogram() {
+  const cv = $('#hist-canvas');
+  if (!cv || !S.img || isPortraitPhone()) return;
+  const src = $('#glcanvas');
+  const W = 128, H = 64;
+  const tmp = document.createElement('canvas');
+  tmp.width = W; tmp.height = H;
+  const g = tmp.getContext('2d');
+  g.drawImage(src, 0, 0, W, H);
+  const d = g.getImageData(0, 0, W, H).data;
+
+  const hr = new Float32Array(256), hg = new Float32Array(256), hb = new Float32Array(256), hl = new Float32Array(256);
+  for (let i = 0; i < d.length; i += 4) {
+    const r = d[i], gg = d[i + 1], b = d[i + 2];
+    hr[r]++; hg[gg]++; hb[b]++;
+    hl[Math.round(0.2126 * r + 0.7152 * gg + 0.0722 * b)]++;
+  }
+
+  const rect = cv.getBoundingClientRect();
+  const dpr = window.devicePixelRatio || 1;
+  cv.width = Math.max(2, rect.width * dpr);
+  cv.height = Math.max(2, rect.height * dpr);
+  const c = cv.getContext('2d');
+  c.clearRect(0, 0, cv.width, cv.height);
+  c.save(); c.scale(dpr, dpr);
+  const w = rect.width, h = rect.height;
+
+  const draw = (arr, color, fill) => {
+    let max = 1;
+    for (let i = 2; i < 254; i++) if (arr[i] > max) max = arr[i];
+    c.beginPath();
+    c.moveTo(0, h);
+    for (let i = 0; i < 256; i++) {
+      const x = (i / 255) * w;
+      const y = h - Math.min(1, arr[i] / max) * (h - 4);
+      c.lineTo(x, y);
+    }
+    c.lineTo(w, h); c.closePath();
+    if (fill) { c.fillStyle = fill; c.fill(); }
+    c.strokeStyle = color; c.lineWidth = 1; c.stroke();
+  };
+
+  if (S.histCh === 'rgb') {
+    c.globalCompositeOperation = 'lighter';
+    draw(hr, '#ff5a5a', 'rgba(255,90,90,.35)');
+    draw(hg, '#4ade80', 'rgba(74,222,128,.35)');
+    draw(hb, '#5b8cff', 'rgba(91,140,255,.35)');
+    c.globalCompositeOperation = 'source-over';
+  } else if (S.histCh === 'lum') draw(hl, '#e9e9ec', 'rgba(233,233,236,.4)');
+  else if (S.histCh === 'r') draw(hr, '#ff5a5a', 'rgba(255,90,90,.4)');
+  else if (S.histCh === 'g') draw(hg, '#4ade80', 'rgba(74,222,128,.4)');
+  else draw(hb, '#5b8cff', 'rgba(91,140,255,.4)');
+  c.restore();
+}
+
+/* ---------- 胶片条 ---------- */
+function renderFilm() {
+  const box = $('#film');
+  if (!box) return;
+  const cnt = $('#film-count'), nm = $('#film-name');
+  box.innerHTML = '';
+  const objs = S.objects || [];
+  if (cnt) cnt.textContent = objs.length ? `1/${objs.length}` : '0/0';
+  if (nm) nm.textContent = S.img ? (S.img.name || '—') : '—';
+
+  if (!objs.length) {
+    const hint = el('div', 'film-item is-empty', S.connected ? '相机内无照片' : '未连接');
+    box.appendChild(hint);
+    return;
+  }
+  objs.slice(0, 60).forEach((o, i) => {
+    const it = el('div', 'film-item' + (i === 0 && S.img && S.img.name === o.filename ? ' is-on' : ''),
+      `<img loading="lazy" src="${Bridge.thumbUrl(o.handle)}"><span class="film-badge">${((o.size || 0) / 1048576).toFixed(1)}M</span>`);
+    it.onclick = () => loadObject(o);
+    box.appendChild(it);
+  });
+}
+
+/* ---------- 缩放 / 模式 ---------- */
+function syncZoomUI() {
+  const v = $('#zoom-val'), r = $('#zoom-range');
+  if (v) v.textContent = Math.round(S.zoom * 100) + '%';
+  if (r && document.activeElement !== r) r.value = Math.round(S.zoom * 100);
+}
+
+function initTopbarExtras() {
+  const r = $('#zoom-range');
+  if (r) {
+    r.addEventListener('input', () => {
+      S.zoom = clamp(parseInt(r.value, 10) / 100, 1, 8);
+      if (S.zoom <= 1) { S.panX = 0; S.panY = 0; }
+      S.applyTransform && S.applyTransform();
+      syncZoomUI();
+    });
+  }
+  $$('.mt').forEach(b => {
+    b.onclick = () => {
+      S.mode = b.dataset.mode;
+      $$('.mt').forEach(x => x.classList.toggle('is-on', x === b));
+      if (S.mode === 'retouch') { S.dock = 'more'; S.sub = S.sub || 'skin'; }
+      else { S.dock = 'adjust'; S.sub = null; }
+      setTool(null);
+      renderDock(); renderTabs(); renderPanel(); renderRibbon();
+    };
+  });
+}
+
 /* ==========================================================================
    演示模式
    ========================================================================== */
@@ -1496,6 +1739,8 @@ function boot() {
   }
   renderHome();
   renderTabs(); renderDock();
+  renderRibbon(); renderRail(); renderHistTabs(); renderFilm();
+  initTopbarExtras();
   syncHistoryButtons();
   initPreviewGestures();
 
