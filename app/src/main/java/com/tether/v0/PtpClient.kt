@@ -289,27 +289,6 @@ class PtpClient(
         throw PtpException("bulkTransfer IN 失败($lastN) @ $what（已 clearHalt 重试3次）")
     }
 
-    /** 非阻塞读走中断端点的相机事件（对齐桌面版 _poll_interrupt_events）。
-     *  尼康相机把 ObjectAdded/CaptureComplete 等事件放这里，长期不读会导致 bulk 端点 STALL。*/
-    private fun pollInterruptEvents() {
-        val conn = connection ?: return
-        val ep = epInterrupt ?: return
-        try {
-            for (i in 0 until 16) {
-                val buf = ByteArray(64)
-                val n = conn.bulkTransfer(ep, buf, buf.size, 50)
-                if (n < 12) break
-                val bb = ByteBuffer.wrap(buf, 0, n).order(ByteOrder.LITTLE_ENDIAN)
-                val len = bb.int
-                val type = bb.short.toInt() and 0xFFFF
-                val code = bb.short.toInt() and 0xFFFF
-                if (len < 12 || len > 4096 || type != TYPE_EVENT) break
-                events.add(code to ByteArray(0))
-                log("  ← 中断事件 0x%04X".format(code))
-            }
-        } catch (_: Exception) {}
-    }
-
     private data class Container(val type: Int, val code: Int, val tid: Int, val payload: ByteArray)
 
     private fun readContainer(what: String): Container {
@@ -364,8 +343,8 @@ class PtpClient(
             if (response == null) throw PtpException("未收到响应容器")
 
             val ok = response == RESP_OK
-            // 对齐桌面版：事务后读走中断端点的相机事件，避免事件堆积触发 bulk STALL
-            pollInterruptEvents()
+            // 注意：不要在主事务循环里读中断端点——尼康相机的中断端点读取会干扰状态机，
+            // 且 bulkTransfer 4参数重载易误用。事件堆积问题改由 clearHalt 兜底。
             return Transaction(opcode, label, response, respName(response!!), ok, data, null).also {
                 log("← $label: ${respName(response)}")
             }
