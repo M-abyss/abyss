@@ -179,6 +179,10 @@ class PtpClient(
         if (targetConfig != null) {
             val ok = conn.setConfiguration(targetConfig)
             log("setConfiguration(id=${targetConfig!!.id})=$ok")
+            // ★相机收到 SET_CONFIGURATION 后需要时间切到 PTP 模式并初始化 bulk 端点。
+            // 立即发 bulk OUT 会被回 STALL（表现就是首笔传输同一秒立即 -1，非超时）。
+            // libusb 底层会等待，Android 必须显式等，否则首笔命令必失败并且端点被锁死。
+            try { Thread.sleep(400) } catch (_: InterruptedException) {}
         }
 
         for (j in 0 until iface.endpointCount) {
@@ -197,6 +201,12 @@ class PtpClient(
         usbInterface = iface
         log("接口 ${iface.id} class=0x%02X, bulk IN=0x%02X OUT=0x%02X".format(
             iface.interfaceClass, epIn!!.address, epOut!!.address))
+        // ★连接后主动清一次两端 STALL（上一次异常测试可能在相机侧留下 halt 残留），
+        // 并再等一小段时间让相机 PTP 状态机稳定。这一步对齐 libusb 的自动恢复行为。
+        clearStall(conn, epIn, "IN")
+        clearStall(conn, epOut, "OUT")
+        try { Thread.sleep(200) } catch (_: InterruptedException) {}
+        log("连接后已主动清 halt + 稳定 200ms")
     }
 
     fun close() {
