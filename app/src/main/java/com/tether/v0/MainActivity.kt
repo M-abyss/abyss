@@ -424,26 +424,28 @@ class MainActivity : ComponentActivity() {
             client.closeSession()
             if (savedCount > 0) {
                 updateStep(4, "完成", "已保存 $savedCount 张到相册")
-                Conclusion(
+                return Conclusion(
                     Level.SUCCESS, "✓✓ 全链路打通！V0 验证通过",
                     "连上→信息→快门→传图 全部成功，联机命门已确认，可进入 M1。请把导出的日志发回，用于固化本次成功的命令。"
                 )
             } else {
                 updateStep(4, "失败", "下载失败")
-                Conclusion(
+                return Conclusion(
                     Level.WARN, "传图失败",
                     "快门与入库成功但 GetObject 下载失败。可先测 GetThumb 小数据传输，确认大文件分块读取逻辑。"
                 )
             }
         } catch (e: Exception) {
             log("✗ 异常: ${e.message}")
-            Conclusion(
+            return Conclusion(
                 Level.FAIL, "执行异常：${e.message}",
                 "请导出日志发回分析。常见原因：权限被撤销、相机断连、OTG 供电不足（换带供电 Hub）。"
             )
         } finally {
             client.close()
         }
+        // try/catch 所有分支均已 return，此行仅为满足编译器对 block body 的返回要求
+        throw IllegalStateException("unreachable")
     }
 
     private fun savePhoto(data: ByteArray, filename: String) {
