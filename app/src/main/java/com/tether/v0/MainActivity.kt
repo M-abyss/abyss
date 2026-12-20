@@ -35,8 +35,11 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.io.PrintWriter
+import java.io.StringWriter
 import java.text.SimpleDateFormat
 import java.util.*
+import kotlin.system.exitProcess
 
 class MainActivity : ComponentActivity() {
 
@@ -70,6 +73,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        installCrashHandler()
         usbManager = getSystemService(Context.USB_SERVICE) as UsbManager
         resetSteps()
 
@@ -104,16 +108,64 @@ class MainActivity : ComponentActivity() {
         STEP_TITLES.forEach { stepStates.add(StepState(it)) }
     }
 
+    /** 兜底：任何未捕获异常都写到 Download 目录，避免闪退后无日志可查。 */
+    private fun installCrashHandler() {
+        val previous = Thread.getDefaultUncaughtExceptionHandler()
+        Thread.setDefaultUncaughtExceptionHandler { thread, throwable ->
+            try {
+                val sw = StringWriter()
+                throwable.printStackTrace(PrintWriter(sw))
+                val body = buildString {
+                    append("TetherV0 CRASH REPORT\n")
+                    append("time=").append(SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.getDefault()).format(Date())).append("\n")
+                    append("thread=").append(thread.name).append("\n")
+                    append("exception=").append(throwable.javaClass.name).append("\n")
+                    append("message=").append(throwable.message).append("\n\n")
+                    append("--- STACK TRACE ---\n").append(sw.toString()).append("\n")
+                    append("--- APP LOG ---\n").append(logLines.joinToString("\n"))
+                }
+                val ts = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.getDefault()).format(Date())
+                val fname = "tetherv0_crash_$ts.txt"
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    val values = android.content.ContentValues().apply {
+                        put(MediaStore.Downloads.DISPLAY_NAME, fname)
+                        put(MediaStore.Downloads.MIME_TYPE, "text/plain")
+                        put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS)
+                    }
+                    val uri = contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                    uri?.let { contentResolver.openOutputStream(it)?.use { os -> os.write(body.toByteArray()) } }
+                } else {
+                    @Suppress("DEPRECATION")
+                    val dir = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "")
+                    File(dir, fname).writeText(body)
+                }
+            } catch (_: Exception) {}
+            previous?.uncaughtException(thread, throwable) ?: exitProcess(1)
+        }
+    }
+
     private fun log(msg: String) {
         val ts = SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date())
-        logLines.add("[$ts] $msg")
-        if (logLines.size > 400) logLines.removeAt(0)
+        val line = "[$ts] $msg"
+        // Compose 状态必须在主线程更新；后台线程（PTP IO）通过 post 切回主线程
+        if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) {
+            logLines.add(line)
+            if (logLines.size > 400) logLines.removeAt(0)
+        } else {
+            runOnUiThread {
+                logLines.add(line)
+                if (logLines.size > 400) logLines.removeAt(0)
+            }
+        }
     }
 
     private fun updateStep(index: Int, status: String, detail: String = "") {
-        if (index in stepStates.indices) {
-            stepStates[index] = stepStates[index].copy(status = status, detail = detail)
+        val apply = {
+            if (index in stepStates.indices) {
+                stepStates[index] = stepStates[index].copy(status = status, detail = detail)
+            }
         }
+        if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) apply() else runOnUiThread(apply)
     }
 
     private fun registerPermissionReceiver() {
