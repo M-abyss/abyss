@@ -1,5 +1,5 @@
 /* ==========================================================================
-   Mister PRO · Photo Studio —— 设计系统（以像素蛋糕界面为基准）
+   M_abyss · Photo Studio —— 设计系统（以像素蛋糕界面为基准）
    视觉语言：
      · 深中性灰底（#1b1b1d / #262628 / #2f2f32），细分割线
      · 黄色主按钮（#f5c518）—— 保存 / 应用
@@ -89,18 +89,19 @@ input { font: inherit; color: inherit; }
   display: grid; place-items: center; color: var(--text-2);
 }
 
-.brand { padding: 6px 4px 20px; }
+.brand { padding: 6px 4px 20px; display: flex; align-items: center; gap: 14px; }
+.brand-logo {
+  width: 64px; height: 64px; flex: none;
+  border-radius: 16px; object-fit: cover;
+  box-shadow: 0 6px 18px rgba(0,0,0,.45), 0 0 0 1px rgba(255,255,255,.08);
+}
+.brand-text { min-width: 0; }
 .brand-name {
-  display: flex; align-items: center; gap: 10px;
-  font-family: "Snell Roundhand", "Brush Script MT", "Segoe Script", cursive;
-  font-size: 42px; line-height: 1; color: #fff;
+  font-size: 30px; line-height: 1.05; color: #fff;
+  font-weight: 700; letter-spacing: .5px;
+  white-space: nowrap;
 }
-.brand-pro {
-  font: 700 11px/1 system-ui, sans-serif; letter-spacing: 1px;
-  padding: 5px 9px; border-radius: var(--r-pill);
-  background: var(--accent); color: var(--accent-ink);
-}
-.brand-sub { margin-top: 10px; font-size: 11px; letter-spacing: 4.5px; color: var(--text-2); }
+.brand-sub { margin-top: 8px; font-size: 11px; letter-spacing: 4.5px; color: var(--text-2); }
 
 .group {
   position: relative;
@@ -314,7 +315,7 @@ input { font: inherit; color: inherit; }
 
 /* 滑杆（右侧数值框，像素蛋糕式） */
 .param { display: flex; align-items: center; gap: 8px; height: 32px; }
-.param-name { width: 62px; flex: none; font-size: 12.5px; color: var(--text-2); }
+.param-name { width: 68px; flex: none; font-size: 12.5px; color: var(--text-2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .slider { position: relative; flex: 1; height: 24px; display: flex; align-items: center; touch-action: none; }
 .slider-track {
   position: absolute; left: 0; right: 0; height: 4px; border-radius: var(--r-pill);
