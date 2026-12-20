@@ -13,5 +13,5 @@ dependencyResolutionManagement {
     }
 }
 
-rootProject.name = "TetherV0"
+rootProject.name = "MisterProStudio"
 include(":app")
