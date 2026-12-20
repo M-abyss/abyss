@@ -3,15 +3,21 @@
    上层 UI 只认 Bridge，不关心底下是桌面 HTTP 还是手机原生。
 
    桌面端：同源 HTTP API（Python 壳托管 UI）
-     GET  /api/status
-     POST /api/connect        {deviceId}
+     GET  /api/status              连接状态
+     GET  /api/devices             尼康设备列表
+     POST /api/connect             {deviceId}
      POST /api/disconnect
-     POST /api/capture
-     GET  /api/objects        → [{handle, filename, size, width, height, captureDate}]
-     GET  /api/object/<handle>  → 原图字节
-     GET  /api/thumb/<handle>   → 缩略图字节
+     POST /api/capture             遥控快门
+     GET  /api/objects             → [{handle, filename, size, width, height, captureDate}]
+     GET  /api/object/<handle>     → 原图字节
+     GET  /api/thumb/<handle>      → 缩略图字节
+     GET  /api/diag                → USB / 驱动 / 占用诊断
+     POST /api/liveview/start      {size, quality}
+     POST /api/liveview/stop
+     GET  /api/liveview/frame      → 一帧 JPEG（拉取式）
+     POST /api/liveview/af         {x, y}  归一化坐标，点击对焦
 
-   手机端：window.TetherNative.call(method, argsJson) → JSON 字符串（同步，运行在后台线程）
+   手机端：window.TetherNative.call(method, argsJson) → JSON 字符串（同步）
      图片走 tether:// 伪协议，由 WebView 的 shouldInterceptRequest 拦截返回字节流。
    ========================================================================== */
 
@@ -52,35 +58,44 @@ const Bridge = (() => {
     }
   }
 
-  const call = env === 'android'
-    ? (m, a) => Promise.resolve(nativeCall(m, a))
-    : (m, a) => {
-        switch (m) {
-          case 'status':     return http('/api/status');
-          case 'listDevices':return http('/api/devices');
-          case 'connect':    return http('/api/connect', post(a));
-          case 'disconnect': return http('/api/disconnect', post(a));
-          case 'capture':    return http('/api/capture', post(a));
-          case 'objects':    return http('/api/objects');
-          case 'objectInfo': return http('/api/object/' + a.handle + '/info');
-          case 'liveView':   return http('/api/liveview');
-          default:           return Promise.resolve({ ok: false, error: '未知方法 ' + m });
-        }
-      };
-
   function post(a) {
     return { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(a || {}) };
   }
 
-  /* ---------- 图片 URL ---------- */
+  const DESKTOP = {
+    status:        ()         => http('/api/status'),
+    listDevices:   ()         => http('/api/devices'),
+    connect:       a          => http('/api/connect', post(a)),
+    disconnect:    a          => http('/api/disconnect', post(a)),
+    capture:       a          => http('/api/capture', post(a)),
+    objects:       ()         => http('/api/objects'),
+    objectInfo:    a          => http('/api/object/' + a.handle + '/info'),
+    diag:          ()         => http('/api/diag'),
+    liveViewStart: a          => http('/api/liveview/start', post(a)),
+    liveViewStop:  a          => http('/api/liveview/stop', post(a)),
+    liveViewAf:    a          => http('/api/liveview/af', post(a)),
+    liveViewInfo:  ()         => http('/api/liveview/info')
+  };
+
+  const call = env === 'android'
+    ? (m, a) => Promise.resolve(nativeCall(m, a))
+    : (m, a) => (DESKTOP[m] ? DESKTOP[m](a || {}) : Promise.resolve({ ok: false, error: '未知方法 ' + m }));
+
+  /* ---------- 图片 URL ----------
+     手机端统一走 WebViewAssetLoader 的同源地址（https://appassets.androidplatform.net/），
+     避免 file:// 页面加载 tether:// 造成画布被污染、WebGL 无法上传纹理。 */
+  const ANDROID_BASE = 'https://appassets.androidplatform.net/';
   function objectUrl(handle) {
-    return env === 'android' ? 'tether://object/' + handle : '/api/object/' + handle;
+    return env === 'android' ? ANDROID_BASE + 'tether/object/' + handle : '/api/object/' + handle;
   }
   function thumbUrl(handle) {
-    return env === 'android' ? 'tether://thumb/' + handle : '/api/thumb/' + handle;
+    return env === 'android' ? ANDROID_BASE + 'tether/thumb/' + handle : '/api/thumb/' + handle;
+  }
+  function liveViewFrameUrl(t) {
+    return env === 'android' ? ANDROID_BASE + 'tether/liveview/frame?t=' + t : '/api/liveview/frame?t=' + t;
   }
 
-  /* ---------- 事件（相机新照片等） ----------
+  /* ---------- 事件（相机新照片 / 拔出等） ----------
      桌面端用轮询，手机端由原生主动回调 window.__tetherEvent。 */
   const listeners = new Map();
   function on(name, cb) {
@@ -115,5 +130,5 @@ const Bridge = (() => {
   }
   function stopPoll() { if (pollTimer) { clearInterval(pollTimer); pollTimer = null; } lastCount = -1; }
 
-  return { env, call, objectUrl, thumbUrl, on, emit, startPoll, stopPoll };
+  return { env, call, objectUrl, thumbUrl, liveViewFrameUrl, on, emit, startPoll, stopPoll };
 })();

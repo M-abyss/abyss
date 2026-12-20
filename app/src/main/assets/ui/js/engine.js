@@ -24,6 +24,11 @@ const Engine = (() => {
   let healTex = null;
   let pool = [];
   const maskTexCache = new Map();
+  // 仅用于「只走修复蒙版、不开皮肤引擎」时喂给皮肤着色器的中性参数
+  const NEUTRAL_SKIN = {
+    smooth: 0, unify: 0, brighten: 0, radius: 12, detailKeep: 1,
+    targetHue: 22, targetSat: 0.34, heal: 100, maskTex: null
+  };
 
   const VS = `
     attribute vec2 a_pos;
@@ -106,6 +111,7 @@ const Engine = (() => {
     uniform sampler2D u_skinMask; // 可选人像蒙版
     uniform float u_hasSkinMask;
     uniform float u_hasHeal;
+    uniform float u_clothAmt;      // 衣物平整强度（G 通道）
     uniform vec4 u_skin;          // smooth, detailKeep, unify, brighten
     uniform vec4 u_target;        // 目标色相(0-1), 目标饱和, 祛瑕强度, 保留
     uniform float u_radius;
@@ -124,10 +130,11 @@ const Engine = (() => {
       vec3 blur = texture2D(u_blur, v_uv).rgb;
       vec3 c = base.rgb;
 
-      // 祛瑕：蒙版内用低频填充
+      // 修复蒙版：R 通道 = 祛瑕，G 通道 = 衣物平整，均用低频填充
       if (u_hasHeal > 0.5) {
-        float hm = texture2D(u_heal, v_uv).r;
-        c = mix(c, blur, clamp(hm * u_target.z, 0.0, 1.0));
+        vec4 hm = texture2D(u_heal, v_uv);
+        c = mix(c, blur, clamp(hm.r * u_target.z, 0.0, 1.0));
+        c = mix(c, blur, clamp(hm.g * u_clothAmt, 0.0, 1.0));
       }
 
       float sw = skinWeight(c);
@@ -150,12 +157,28 @@ const Engine = (() => {
       gl_FragColor = vec4(clamp(c, 0.0, 1.0), base.a);
     }`;
 
+  /* ---------------- 仿制图章：按蒙版从偏移位置取样 ---------------- */
+  const FS_CLONE = `
+    precision highp float;
+    varying vec2 v_uv;
+    uniform sampler2D u_img;
+    uniform sampler2D u_mask;
+    uniform vec2 u_off;
+    void main() {
+      vec4 c = texture2D(u_img, v_uv);
+      float m = clamp(texture2D(u_mask, v_uv).r, 0.0, 1.0);
+      vec4 s = texture2D(u_img, clamp(v_uv - u_off, 0.001, 0.999));
+      gl_FragColor = mix(c, s, m);
+    }`;
+
   /* ---------------- 调色 ---------------- */
   const FS_GRADE = COMMON + `
     uniform sampler2D u_img;
     uniform sampler2D u_lut;
     uniform sampler2D u_mask;
+    uniform sampler2D u_blur;
     uniform float u_hasMask;
+    uniform float u_hasBlur;
     uniform float u_maskAmt;
     uniform float u_maskInv;
 
@@ -163,6 +186,9 @@ const Engine = (() => {
     uniform vec4 u_light;   // exposure, contrast, highlights, shadows
     uniform vec2 u_light2;  // whites, blacks
     uniform vec2 u_color;   // saturation, vibrance
+    uniform vec4 u_fx;      // clarity, sharpen, vignette, grain
+    uniform float u_fade;
+    uniform vec2 u_res;
     uniform vec3 u_hsl[8];
     uniform float u_hslC[8];
     uniform float u_skin;
@@ -221,6 +247,30 @@ const Engine = (() => {
       c.r = texture2D(u_lut, vec2(c.r, 0.5)).r;
       c.g = texture2D(u_lut, vec2(c.g, 0.5)).g;
       c.b = texture2D(u_lut, vec2(c.b, 0.5)).b;
+
+      // 清晰度（中间调局部对比）/ 锐化（高频增强），需要低频参考
+      if (u_hasBlur > 0.5) {
+        vec3 b = texture2D(u_blur, v_uv).rgb;
+        vec3 d = c - b;
+        float mid = 1.0 - abs(dot(c, LUMA) - 0.5) * 2.0;
+        c += d * u_fx.x * 0.9 * clamp(mid, 0.0, 1.0);
+        c += d * u_fx.y * 1.6;
+      }
+
+      // 褪色：整体压对比并抬黑场
+      c = mix(c, vec3(0.5) + (c - 0.5) * 0.82, u_fade * 0.6);
+
+      // 暗角
+      vec2 q = v_uv - 0.5;
+      float rad = length(q) * 1.4142;
+      c *= 1.0 - u_fx.z * smoothstep(0.35, 1.0, rad) * 0.9;
+
+      // 颗粒
+      if (u_fx.w > 0.001) {
+        float n = fract(sin(dot(v_uv * u_res, vec2(12.9898, 78.233))) * 43758.5453);
+        c += (n - 0.5) * u_fx.w * 0.14;
+      }
+
       return clamp(c, 0.0, 1.0);
     }
 
@@ -272,6 +322,7 @@ const Engine = (() => {
     P.warp = makeProgram(FS_WARP);
     P.blur = makeProgram(FS_BLUR);
     P.skin = makeProgram(FS_SKIN);
+    P.clone = makeProgram(FS_CLONE);
     P.grade = makeProgram(FS_GRADE);
 
     quad = gl.createBuffer();
@@ -465,6 +516,17 @@ const Engine = (() => {
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
   }
 
+  function passClone(srcTex, dst, w, h, clone) {
+    const pr = P.clone;
+    gl.useProgram(pr.p);
+    target(dst, w, h);
+    tex(0, srcTex, pr, 'u_img');
+    tex(1, maskTexture(clone.mask, clone.key) || srcTex, pr, 'u_mask');
+    gl.uniform2f(pr.u('u_off'), clone.dx || 0, clone.dy || 0);
+    bindQuad();
+    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+  }
+
   function passSkin(srcTex, blurTex, dst, w, h, skin) {
     const pr = P.skin;
     gl.useProgram(pr.p);
@@ -473,6 +535,7 @@ const Engine = (() => {
     tex(1, blurTex, pr, 'u_blur');
     tex(2, healTex || srcTex, pr, 'u_heal');
     gl.uniform1f(pr.u('u_hasHeal'), healTex ? 1 : 0);
+    gl.uniform1f(pr.u('u_clothAmt'), (skin.cloth == null ? 100 : skin.cloth) / 100);
     const sm = skin.maskTex || null;
     tex(3, sm || srcTex, pr, 'u_skinMask');
     gl.uniform1f(pr.u('u_hasSkinMask'), sm ? 1 : 0);
@@ -491,7 +554,7 @@ const Engine = (() => {
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
   }
 
-  function passGrade(srcTex, dst, w, h, adj, layer, opt) {
+  function passGrade(srcTex, dst, w, h, adj, layer, opt, blurTex) {
     const pr = P.grade;
     gl.useProgram(pr.p);
     target(dst, w, h);
@@ -503,6 +566,10 @@ const Engine = (() => {
       norm(adj.contrast, 0), norm(adj.highlights, 0), norm(adj.shadows, 0));
     gl.uniform2f(pr.u('u_light2'), norm(adj.whites, 0), norm(adj.blacks, 0));
     gl.uniform2f(pr.u('u_color'), norm(adj.saturation, 0), norm(adj.vibrance, 0));
+    gl.uniform4f(pr.u('u_fx'),
+      norm(adj.clarity, 0), norm(adj.sharpen, 0), norm(adj.vignette, 0), norm(adj.grain, 0));
+    gl.uniform1f(pr.u('u_fade'), norm(adj.fade, 0));
+    gl.uniform2f(pr.u('u_res'), w, h);
 
     const hsl = new Float32Array(24), centers = new Float32Array(8);
     HSL_CHANNELS.forEach((ch, i) => {
@@ -524,6 +591,8 @@ const Engine = (() => {
     gl.uniform1f(pr.u('u_hasMask'), maskTex ? 1 : 0);
     gl.uniform1f(pr.u('u_maskAmt'), layer && layer.strength != null ? layer.strength : 1);
     gl.uniform1f(pr.u('u_maskInv'), layer && layer.invert ? 1 : 0);
+    tex(3, blurTex || srcTex, pr, 'u_blur');
+    gl.uniform1f(pr.u('u_hasBlur'), blurTex ? 1 : 0);
 
     bindQuad();
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
@@ -531,7 +600,7 @@ const Engine = (() => {
 
   /**
    * 渲染到目标（null = 主画布）。
-   * opt: { bypass, skin:{...}, liquify:boolean, w, h, toFbo }
+   * opt: { bypass, skin:{...}, liquify:boolean, clone:{mask,key,dx,dy}, w, h, toFbo, finalFbo }
    */
   function render(layers, opt = {}) {
     if (!imgTex) return;
@@ -539,37 +608,54 @@ const Engine = (() => {
     const h = opt.h || canvas.height;
     releasePool();
 
+    const list = layers || [];
     let src = imgTex;
+    let blurTex = null;
+
     if (!opt.bypass) {
       if (opt.liquify && fieldTex) {
         const d = acquire(w, h);
         passWarp(src, d, w, h);
         src = d.tex;
       }
-      const sk = opt.skin;
-      if (sk && sk.enabled) {
-        const need = (sk.smooth || 0) > 0 || (sk.unify || 0) > 0 || (sk.brighten || 0) > 0 || healTex;
-        if (need) {
-          const rad = Math.max(0.4, (sk.radius || 12) / 1000);
-          const b1 = acquire(w, h), b2 = acquire(w, h);
-          passBlur(src, b1, w, h, rad / w * 3.0, 0);
-          passBlur(b1.tex, b2, w, h, 0, rad / h * 3.0);
+      if (opt.clones && opt.clones.length) {
+        for (const cl of opt.clones) {
+          if (!cl || !cl.mask) continue;
           const d = acquire(w, h);
-          passSkin(src, b2.tex, d, w, h, sk);
+          passClone(src, d, w, h, cl);
+          src = d.tex;
+        }
+      }
+
+      const sk = opt.skin;
+      const needSkin = !!(sk && sk.enabled &&
+        ((sk.smooth || 0) > 0 || (sk.unify || 0) > 0 || (sk.brighten || 0) > 0));
+      const needHeal = !!healTex;
+      const needFx = list.some(L => L.adjust &&
+        (((L.adjust.clarity || 0) !== 0) || ((L.adjust.sharpen || 0) !== 0)));
+
+      if (needSkin || needHeal || needFx) {
+        const rad = Math.max(0.4, ((sk && sk.radius) || 12) / 1000);
+        const b1 = acquire(w, h), b2 = acquire(w, h);
+        passBlur(src, b1, w, h, rad / w * 3.0, 0);
+        passBlur(b1.tex, b2, w, h, 0, rad / h * 3.0);
+        blurTex = b2.tex;
+        if (needSkin || needHeal) {
+          const d = acquire(w, h);
+          passSkin(src, blurTex, d, w, h, sk || NEUTRAL_SKIN);
           src = d.tex;
         }
       }
     }
 
-    const list = layers || [];
     for (let i = 0; i < list.length; i++) {
       const L = list[i];
       const last = i === list.length - 1;
-      if (last && opt.finalFbo) passGrade(src, opt.finalFbo, w, h, L.adjust, L, opt);
-      else if (last && !opt.toFbo) passGrade(src, null, w, h, L.adjust, L, opt);
+      if (last && opt.finalFbo) passGrade(src, opt.finalFbo, w, h, L.adjust, L, opt, blurTex);
+      else if (last && !opt.toFbo) passGrade(src, null, w, h, L.adjust, L, opt, blurTex);
       else {
         const dst = acquire(w, h);
-        passGrade(src, dst, w, h, L.adjust, L, opt);
+        passGrade(src, dst, w, h, L.adjust, L, opt, blurTex);
         src = dst.tex;
       }
     }

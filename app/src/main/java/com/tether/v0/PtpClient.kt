@@ -56,13 +56,29 @@ class PtpClient(
         const val OC_GET_THUMB = 0x100A
         const val OC_INITIATE_CAPTURE = 0x100E
 
+        const val OC_GET_PROP_VALUE = 0x1015
+        const val OC_SET_PROP_VALUE = 0x1016
+
         const val OC_NIKON_CHANGE_CAMERA_MODE = 0x90C2
         const val OC_NIKON_DEVICE_READY = 0x90C8
         const val OC_NIKON_GET_VENDOR_STORAGE_IDS = 0x9209
         const val OC_NIKON_INITIATE_CAPTURE_REC_IN_MEDIA = 0x9207
         const val OC_NIKON_CHANGE_APPLICATION_MODE = 0x9435
 
+        // 实时取景（已在桌面端 Z50 II 真机验证通过的同一套命令）
+        const val OC_NIKON_START_LIVEVIEW = 0x9201
+        const val OC_NIKON_END_LIVEVIEW = 0x9202
+        const val OC_NIKON_GET_LIVEVIEW_IMG = 0x9203
+        const val OC_NIKON_GET_LIVEVIEW_IMG_EX = 0x9428
+        const val OC_NIKON_CHANGE_AF_AREA = 0x9205
+        const val OC_NIKON_AF_DRIVE = 0x90C1
+
+        const val DPC_LIVEVIEW_PROHIBIT = 0xD1A4
+        const val DPC_LIVEVIEW_SIZE = 0xD1AC
+        const val DPC_LIVEVIEW_COMPRESSION = 0xD1BC
+
         const val RESP_OK = 0x2001
+        const val RESP_DEVICE_BUSY = 0x2019
         const val EVENT_OBJECT_ADDED = 0x4002
 
         fun opName(op: Int) = when (op) {
@@ -79,6 +95,14 @@ class PtpClient(
             OC_NIKON_DEVICE_READY -> "Nikon.DeviceReady"
             OC_NIKON_GET_VENDOR_STORAGE_IDS -> "Nikon.GetVendorStorageIDs"
             OC_NIKON_INITIATE_CAPTURE_REC_IN_MEDIA -> "Nikon.InitiateCaptureRecInMedia"
+            OC_GET_PROP_VALUE -> "GetPropValue"
+            OC_SET_PROP_VALUE -> "SetPropValue"
+            OC_NIKON_START_LIVEVIEW -> "Nikon.StartLiveView"
+            OC_NIKON_END_LIVEVIEW -> "Nikon.EndLiveView"
+            OC_NIKON_GET_LIVEVIEW_IMG -> "Nikon.GetLiveViewImg"
+            OC_NIKON_GET_LIVEVIEW_IMG_EX -> "Nikon.GetLiveViewImgEx"
+            OC_NIKON_CHANGE_AF_AREA -> "Nikon.ChangeAfArea"
+            OC_NIKON_AF_DRIVE -> "Nikon.AfDrive"
             else -> "0x%04X".format(op)
         }
 
@@ -102,6 +126,28 @@ class PtpClient(
                 if (device.vendorId == 0x04B0) list.add(device) // Nikon
             }
             return list
+        }
+
+        /** 设备是否暴露 Still Image Capture(class 6) 接口 —— 即是否处于 MTP/PTP 模式。 */
+        fun hasPtpInterface(dev: UsbDevice): Boolean {
+            for (ci in 0 until dev.configurationCount) {
+                val cfg = dev.getConfiguration(ci)
+                for (ii in 0 until cfg.interfaceCount) {
+                    if (cfg.getInterface(ii).interfaceClass == UsbConstants.USB_CLASS_STILL_IMAGE) return true
+                }
+            }
+            return false
+        }
+
+        /** 设备声明的最大取电（mA）；读不到返回 -1。供电不足是有线联机最常见的物理根因。 */
+        fun declaredMaxPower(dev: UsbDevice): Int {
+            var best = -1
+            for (ci in 0 until dev.configurationCount) {
+                val cfg = dev.getConfiguration(ci)
+                val v = try { cfg.maxPower * 2 } catch (_: Exception) { -1 }
+                if (v > best) best = v
+            }
+            return best
         }
     }
 
@@ -566,6 +612,153 @@ class PtpClient(
             log("✗ GetObject 失败: ${e.message}")
             return Transaction(OC_GET_OBJECT, "GetObject", null, "ERROR", false, null, e.message)
         }
+    }
+
+    // ---- 属性 ----
+    fun getProp(code: Int): Transaction =
+        transaction(OC_GET_PROP_VALUE, intArrayOf(code), label = "GetProp(0x%04X)".format(code))
+
+    fun setProp(code: Int, payload: ByteArray): Transaction =
+        transaction(OC_SET_PROP_VALUE, intArrayOf(code), label = "SetProp(0x%04X)".format(code), dataOut = payload)
+
+    /** 读 u32 属性值；失败返回 null。 */
+    fun getPropU32(code: Int): Long? {
+        val tx = getProp(code)
+        val d = tx.data ?: return null
+        if (!tx.ok || d.size < 4) return null
+        val bb = ByteBuffer.wrap(d).order(ByteOrder.LITTLE_ENDIAN)
+        return bb.int.toLong() and 0xFFFFFFFFL
+    }
+
+    // ---- 实时取景 ----
+    /**
+     * 0x9201 StartLiveView + DeviceReady 轮询。
+     * 与桌面端 start_liveview 完全同构：先查禁止条件，再设取景尺寸/压缩（被拒绝不阻塞）。
+     * @return null 表示成功；否则为中文失败原因。
+     */
+    fun startLiveView(size: Int = 2, quality: Int = 2): String? {
+        val cond = getPropU32(DPC_LIVEVIEW_PROHIBIT)
+        if (cond != null && cond != 0L) {
+            log("LiveViewProhibitionCondition=0x%08X".format(cond))
+            if (cond and 0x8000L == 0L) {
+                return "相机当前不允许开启实时取景（0x%08X）：请退出录像、装好镜头、确认电池电量与机身温度".format(cond)
+            }
+            // bit15 = 正在处理上一张拍摄，可稍等
+            for (i in 0 until 20) {
+                Thread.sleep(100)
+                val again = getPropU32(DPC_LIVEVIEW_PROHIBIT)
+                if (again == null || again == 0L) break
+            }
+        }
+        for ((code, v) in listOf(DPC_LIVEVIEW_SIZE to size, DPC_LIVEVIEW_COMPRESSION to quality)) {
+            try {
+                val r = setProp(code, byteArrayOf((v and 0xFF).toByte()))
+                if (!r.ok) log("设置属性 0x%04X=%d 被拒绝（忽略）".format(code, v))
+            } catch (e: Exception) {
+                log("设置属性 0x%04X 异常（忽略）: %s".format(code, e.message))
+            }
+        }
+        val st = transaction(OC_NIKON_START_LIVEVIEW, label = "StartLiveView")
+        if (!st.ok) return "StartLiveView 失败: ${st.responseName}"
+        for (i in 0 until 60) {
+            val r = transaction(OC_NIKON_DEVICE_READY, label = "DeviceReady")
+            if (r.ok) return null
+            if (r.response == RESP_DEVICE_BUSY) { Thread.sleep(50); continue }
+            return "相机未进入实时取景: ${r.responseName}"
+        }
+        return "等待实时取景就绪超时"
+    }
+
+    fun endLiveView(): Boolean {
+        return try {
+            transaction(OC_NIKON_END_LIVEVIEW, label = "EndLiveView").ok
+        } catch (e: Exception) {
+            log("EndLiveView 异常: ${e.message}")
+            false
+        }
+    }
+
+    /**
+     * 拉一帧。优先 0x9428，退回 0x9203。
+     * @return (jpeg, info)；info 与桌面端 parse_liveview 字段一致。
+     */
+    fun getLiveViewFrame(): Pair<ByteArray, LiveViewInfo>? {
+        for (op in intArrayOf(OC_NIKON_GET_LIVEVIEW_IMG_EX, OC_NIKON_GET_LIVEVIEW_IMG)) {
+            val tx = try {
+                transaction(op, label = opName(op))
+            } catch (e: Exception) {
+                log("${opName(op)} 异常: ${e.message}")
+                continue
+            }
+            if (tx.ok && tx.data != null && tx.data!!.size > 64) {
+                return parseLiveView(tx.data!!)
+            }
+            log("${opName(op)}: ${tx.responseName}")
+        }
+        return null
+    }
+
+    /** 点击对焦：ChangeAfArea(像素坐标) + AfDrive。 */
+    fun focusAt(x: Int, y: Int): Boolean {
+        val a = transaction(OC_NIKON_CHANGE_AF_AREA, intArrayOf(x, y), label = "ChangeAfArea")
+        val b = transaction(OC_NIKON_AF_DRIVE, label = "AfDrive")
+        return a.ok && b.ok
+    }
+
+    data class LiveViewInfo(
+        var jpegLen: Int = 0,
+        var wholeW: Int = 0,
+        var wholeH: Int = 0,
+        var focus: Int = 0,
+        var boxes: Int = 0,
+        var afW: Int = 0,
+        var afH: Int = 0,
+        var afCx: Int = 0,
+        var afCy: Int = 0
+    ) {
+        fun hasAf() = afW > 0 && afH > 0
+    }
+
+    /**
+     * 实时取景帧 = 大端显示信息头 + JPEG。
+     * 头偏移：12=JPEG 长度(u32)、16/18=whole 宽高(u16)、42=对焦结果(1 未合焦/2 已合焦)、
+     * 48 起为 AF 框 [w,h,cx,cy] u16。JPEG 从 FF D8 FF 开始。
+     */
+    fun parseLiveView(data: ByteArray): Pair<ByteArray, LiveViewInfo> {
+        val info = LiveViewInfo()
+        var idx = -1
+        val limit = minOf(data.size - 3, 4096)
+        for (i in 0..limit) {
+            if ((data[i].toInt() and 0xFF) == 0xFF &&
+                (data[i + 1].toInt() and 0xFF) == 0xD8 &&
+                (data[i + 2].toInt() and 0xFF) == 0xFF) { idx = i; break }
+        }
+        if (idx < 0) return data to info
+        val hdr = data.copyOfRange(0, idx)
+        var jpeg = data.copyOfRange(idx, data.size)
+        try {
+            val hb = ByteBuffer.wrap(hdr).order(ByteOrder.BIG_ENDIAN)
+            if (hdr.size >= 20) {
+                hb.position(12)
+                info.jpegLen = hb.int
+                info.wholeW = hb.short.toInt() and 0xFFFF
+                info.wholeH = hb.short.toInt() and 0xFFFF
+            }
+            if (hdr.size >= 46) {
+                info.focus = hdr[42].toInt() and 0xFF
+                info.boxes = hdr[44].toInt() and 0xFF
+            }
+            if (hdr.size >= 56) {
+                hb.position(48)
+                info.afW = hb.short.toInt() and 0xFFFF
+                info.afH = hb.short.toInt() and 0xFFFF
+                info.afCx = hb.short.toInt() and 0xFFFF
+                info.afCy = hb.short.toInt() and 0xFFFF
+            }
+        } catch (_: Exception) {}
+        val n = info.jpegLen
+        if (n > 0 && n <= jpeg.size) jpeg = jpeg.copyOfRange(0, n)
+        return jpeg to info
     }
 
     // ---- 解析 ----
