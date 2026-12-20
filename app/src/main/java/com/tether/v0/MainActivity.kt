@@ -356,7 +356,20 @@ class MainActivity : ComponentActivity() {
                         client.close()
                         Thread.sleep(1000)
                     }
-                    client.open()
+                    // ★每次都重新向系统取设备对象：相机重枚举后旧的 UsbDevice 句柄会失效，
+                    // 用旧句柄 openDevice 拿到的连接必然是坏的（这是「重连后 OUT 也超时」的另一个成因）。
+                    val fresh = PtpClient.findNikonDevices(usbManager)
+                    if (fresh.isEmpty()) {
+                        lastErr = "相机已从 USB 总线消失（重枚举/掉线）"
+                        log("· 第 $attempt 次：$lastErr")
+                        Thread.sleep(1500)
+                        continue
+                    }
+                    val dev = fresh.first()
+                    if (attempt > 1 && dev.deviceName != device.deviceName) {
+                        log("· 设备节点已变化: ${device.deviceName} → ${dev.deviceName}")
+                    }
+                    client.open(dev)
                     if (attempt == 1) {
                         updateStep(0, "完成", "USB + PTP 接口已打开")
                         log("✓ 连接成功")
