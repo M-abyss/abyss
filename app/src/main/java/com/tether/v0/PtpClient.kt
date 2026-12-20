@@ -53,6 +53,7 @@ class PtpClient(
         const val OC_GET_OBJECT_HANDLES = 0x1007
         const val OC_GET_OBJECT_INFO = 0x1008
         const val OC_GET_OBJECT = 0x1009
+        const val OC_GET_THUMB = 0x100A
         const val OC_INITIATE_CAPTURE = 0x100E
 
         const val OC_NIKON_CHANGE_CAMERA_MODE = 0x90C2
@@ -71,6 +72,7 @@ class PtpClient(
             OC_GET_OBJECT_HANDLES -> "GetObjectHandles"
             OC_GET_OBJECT_INFO -> "GetObjectInfo"
             OC_GET_OBJECT -> "GetObject"
+            OC_GET_THUMB -> "GetThumb"
             OC_INITIATE_CAPTURE -> "InitiateCapture"
             OC_NIKON_CHANGE_APPLICATION_MODE -> "Nikon.ChangeApplicationMode"
             OC_NIKON_CHANGE_CAMERA_MODE -> "Nikon.ChangeCameraMode"
@@ -122,7 +124,8 @@ class PtpClient(
         var compressedSize: Long = 0,
         var width: Long = 0,
         var height: Long = 0,
-        var filename: String = ""
+        var filename: String = "",
+        var captureDate: String = ""
     )
 
     data class Transaction(
@@ -514,6 +517,12 @@ class PtpClient(
         return tx to oi
     }
 
+    /** 取缩略图（0x100A）。失败返回 null，UI 侧回退为直接拉原图。 */
+    fun getThumb(handle: Int): ByteArray? {
+        val tx = transaction(OC_GET_THUMB, intArrayOf(handle), label = "GetThumb")
+        return if (tx.ok && tx.data != null && tx.data!!.size > 4) tx.data else null
+    }
+
     /** 下载对象；大文件按容器长度分块读取。onProgress(done, total) 供 UI 显示进度。 */
     fun getObject(handle: Int, onProgress: (Int, Int) -> Unit): Transaction {
         val txId = nextTid()
@@ -566,6 +575,9 @@ class PtpClient(
         if (n == 0) return ""
         val bytes = ByteArray((n - 1) * 2)
         bb.get(bytes)
+        // ★ 必须消费结尾 2 字节 null：V0 真机日志里厂商/型号/版本/SN 与文件名全空，
+        //   根因就是这里漏跳 null，导致后续字段整体错位。
+        if (bb.remaining() >= 2) bb.position(bb.position() + 2)
         return String(bytes, Charsets.UTF_16LE).trimEnd('\u0000')
     }
 
@@ -614,7 +626,8 @@ class PtpClient(
         bb.int // AssociationDesc
         bb.int // SequenceNumber
         val filename = parsePtpString(bb)
-        return ObjectInfo(format, size, width, height, filename)
+        val captureDate = parsePtpString(bb)
+        return ObjectInfo(format, size, width, height, filename, captureDate)
     }
 
 }
