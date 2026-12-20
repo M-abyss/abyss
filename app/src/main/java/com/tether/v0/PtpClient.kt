@@ -128,26 +128,43 @@ class PtpClient(
 
     // ---- 生命周期 ----
     fun open() {
-        // 找 Still Image Capture 接口（class 6），找不到则退回有 bulk IN+OUT 的接口
+        // 关键修复：遍历【所有配置】找含 Still Image Capture (class 6) 接口的配置。
+        // 旧实现用 device.getInterface()（扁平化所有配置的接口），可能选到未激活配置里的接口，
+        // 导致 bulkTransfer OUT 超时返回 -1。桌面版 ptp_core.py 显式 set_configuration，这里对齐。
+        var targetConfigId = -1
         var iface: UsbInterface? = null
-        for (i in 0 until device.interfaceCount) {
-            val candidate = device.getInterface(i)
-            if (candidate.interfaceClass == UsbConstants.USB_CLASS_STILL_IMAGE) {
-                iface = candidate
-                break
+        for (ci in 0 until device.configurationCount) {
+            val cfg = device.getConfiguration(ci)
+            for (ii in 0 until cfg.interfaceCount) {
+                val candidate = cfg.getInterface(ii)
+                if (candidate.interfaceClass == UsbConstants.USB_CLASS_STILL_IMAGE) {
+                    targetConfigId = cfg.id
+                    iface = candidate
+                    break
+                }
             }
+            if (iface != null) break
         }
         if (iface == null) {
-            for (i in 0 until device.interfaceCount) {
-                val candidate = device.getInterface(i)
-                var hasIn = false; var hasOut = false
-                for (j in 0 until candidate.endpointCount) {
-                    val ep = candidate.getEndpoint(j)
-                    if (ep.type != UsbConstants.USB_ENDPOINT_XFER_BULK) continue
-                    if (ep.direction == UsbConstants.USB_DIR_IN) hasIn = true
-                    if (ep.direction == UsbConstants.USB_DIR_OUT) hasOut = true
+            // 回退：找有 bulk IN+OUT 的接口的配置
+            for (ci in 0 until device.configurationCount) {
+                val cfg = device.getConfiguration(ci)
+                for (ii in 0 until cfg.interfaceCount) {
+                    val candidate = cfg.getInterface(ii)
+                    var hasIn = false; var hasOut = false
+                    for (j in 0 until candidate.endpointCount) {
+                        val ep = candidate.getEndpoint(j)
+                        if (ep.type != UsbConstants.USB_ENDPOINT_XFER_BULK) continue
+                        if (ep.direction == UsbConstants.USB_DIR_IN) hasIn = true
+                        if (ep.direction == UsbConstants.USB_DIR_OUT) hasOut = true
+                    }
+                    if (hasIn && hasOut) {
+                        targetConfigId = cfg.id
+                        iface = candidate
+                        break
+                    }
                 }
-                if (hasIn && hasOut) { iface = candidate; break }
+                if (iface != null) break
             }
         }
         if (iface == null) throw PtpException("未找到 PTP 接口（Still Image / bulk IN+OUT）")
@@ -155,6 +172,13 @@ class PtpClient(
         val conn = manager.openDevice(device)
             ?: throw PtpException("openDevice 失败：请检查 USB 权限是否已授予")
         connection = conn
+
+        // 对齐桌面端 set_configuration：确保激活的是含 PTP 接口的配置（根因修复）。
+        // 注意：setConfiguration 会重置已声明接口，所以必须在 claimInterface 之前调用。
+        if (targetConfigId >= 0) {
+            val ok = conn.setConfiguration(targetConfigId)
+            log("setConfiguration($targetConfigId)=$ok")
+        }
 
         for (j in 0 until iface.endpointCount) {
             val ep = iface.getEndpoint(j)
@@ -194,13 +218,26 @@ class PtpClient(
 
     private fun writeRaw(data: ByteArray, what: String) {
         val conn = connection ?: throw PtpException("连接已关闭")
-        var off = 0
-        while (off < data.size) {
-            val want = minOf(data.size - off, 16384)
-            val n = conn.bulkTransfer(epOut, data, off, want, timeoutMs)
-            if (n <= 0) throw PtpException("bulkTransfer OUT 失败($n) @ $what")
-            off += n
+        val out = epOut ?: throw PtpException("缺少 bulk OUT 端点")
+        // 部分机型首次 bulk OUT 会 stall 返回 -1，重试几次（每次超时后重试）。
+        var lastN = 0
+        for (attempt in 1..3) {
+            var off = 0
+            var ok = true
+            while (off < data.size) {
+                val want = minOf(data.size - off, 16384)
+                val n = conn.bulkTransfer(out, data, off, want, timeoutMs)
+                if (n <= 0) {
+                    lastN = n
+                    log("  bulk OUT 第${attempt}次失败($n) @ $what")
+                    ok = false
+                    break
+                }
+                off += n
+            }
+            if (ok) return
         }
+        throw PtpException("bulkTransfer OUT 失败($lastN) @ $what（已重试3次）")
     }
 
     private fun readExact(size: Int, what: String): ByteArray {
