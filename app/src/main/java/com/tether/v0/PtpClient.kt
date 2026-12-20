@@ -217,10 +217,24 @@ class PtpClient(
         return tid
     }
 
+    /**
+     * 清除端点 STALL。★关键：Android 的 bulkTransfer 遇到 STALL 只会返回 -1，
+     * 不会像 libusb 那样自动恢复；必须显式 clearHalt，否则后续所有传输都死锁。
+     * 桌面版能成功正是依赖 libusb 的自动恢复，这是两端行为差异的根因。
+     */
+    private fun clearStall(conn: UsbDeviceConnection, ep: UsbEndpoint?, tag: String) {
+        if (ep == null) return
+        try {
+            val ok = conn.clearHalt(ep)
+            log("  ⟳ clearHalt($tag, 0x%02X)=$ok".format(ep.address))
+        } catch (e: Exception) {
+            log("  ⟳ clearHalt($tag) 异常: ${e.message}")
+        }
+    }
+
     private fun writeRaw(data: ByteArray, what: String) {
         val conn = connection ?: throw PtpException("连接已关闭")
         val out = epOut ?: throw PtpException("缺少 bulk OUT 端点")
-        // 部分机型首次 bulk OUT 会 stall 返回 -1，重试几次（每次超时后重试）。
         var lastN = 0
         for (attempt in 1..3) {
             var off = 0
@@ -231,6 +245,9 @@ class PtpClient(
                 if (n <= 0) {
                     lastN = n
                     log("  bulk OUT 第${attempt}次失败($n) @ $what")
+                    // 失败即清两端 STALL 再重试（对端可能在 IN 上 stall，也要一起清）
+                    clearStall(conn, out, "OUT")
+                    clearStall(conn, epIn, "IN")
                     ok = false
                     break
                 }
@@ -238,20 +255,54 @@ class PtpClient(
             }
             if (ok) return
         }
-        throw PtpException("bulkTransfer OUT 失败($lastN) @ $what（已重试3次）")
+        throw PtpException("bulkTransfer OUT 失败($lastN) @ $what（已 clearHalt 重试3次）")
     }
 
     private fun readExact(size: Int, what: String): ByteArray {
         val conn = connection ?: throw PtpException("连接已关闭")
+        val inEp = epIn ?: throw PtpException("缺少 bulk IN 端点")
         val out = ByteArray(size)
         var off = 0
-        while (off < size) {
-            val want = minOf(size - off, 16384)
-            val n = conn.bulkTransfer(epIn, out, off, want, timeoutMs)
-            if (n <= 0) throw PtpException("bulkTransfer IN 超时/失败($n) @ $what")
-            off += n
+        var lastN = 0
+        for (attempt in 1..3) {
+            var ok = true
+            while (off < size) {
+                val want = minOf(size - off, 16384)
+                val n = conn.bulkTransfer(inEp, out, off, want, timeoutMs)
+                if (n <= 0) {
+                    lastN = n
+                    log("  bulk IN 第${attempt}次失败($n) @ $what")
+                    clearStall(conn, inEp, "IN")
+                    clearStall(conn, epOut, "OUT")
+                    ok = false
+                    break
+                }
+                off += n
+            }
+            if (ok) return out
         }
-        return out
+        throw PtpException("bulkTransfer IN 失败($lastN) @ $what（已 clearHalt 重试3次）")
+    }
+
+    /** 非阻塞读走中断端点的相机事件（对齐桌面版 _poll_interrupt_events）。
+     *  尼康相机把 ObjectAdded/CaptureComplete 等事件放这里，长期不读会导致 bulk 端点 STALL。*/
+    private fun pollInterruptEvents() {
+        val conn = connection ?: return
+        val ep = epInterrupt ?: return
+        try {
+            for (i in 0 until 16) {
+                val buf = ByteArray(64)
+                val n = conn.bulkTransfer(ep, buf, buf.size, 50)
+                if (n < 12) break
+                val bb = ByteBuffer.wrap(buf, 0, n).order(ByteOrder.LITTLE_ENDIAN)
+                val len = bb.int
+                val type = bb.short.toInt() and 0xFFFF
+                val code = bb.short.toInt() and 0xFFFF
+                if (len < 12 || len > 4096 || type != TYPE_EVENT) break
+                events.add(code to ByteArray(0))
+                log("  ← 中断事件 0x%04X".format(code))
+            }
+        } catch (_: Exception) {}
     }
 
     private data class Container(val type: Int, val code: Int, val tid: Int, val payload: ByteArray)
@@ -308,6 +359,8 @@ class PtpClient(
             if (response == null) throw PtpException("未收到响应容器")
 
             val ok = response == RESP_OK
+            // 对齐桌面版：事务后读走中断端点的相机事件，避免事件堆积触发 bulk STALL
+            pollInterruptEvents()
             return Transaction(opcode, label, response, respName(response!!), ok, data, null).also {
                 log("← $label: ${respName(response)}")
             }
