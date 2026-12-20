@@ -179,10 +179,6 @@ class PtpClient(
         if (targetConfig != null) {
             val ok = conn.setConfiguration(targetConfig)
             log("setConfiguration(id=${targetConfig!!.id})=$ok")
-            // ★相机收到 SET_CONFIGURATION 后需要时间切到 PTP 模式并初始化 bulk 端点。
-            // 立即发 bulk OUT 会被回 STALL（表现就是首笔传输同一秒立即 -1，非超时）。
-            // libusb 底层会等待，Android 必须显式等，否则首笔命令必失败并且端点被锁死。
-            try { Thread.sleep(400) } catch (_: InterruptedException) {}
         }
 
         for (j in 0 until iface.endpointCount) {
@@ -201,12 +197,6 @@ class PtpClient(
         usbInterface = iface
         log("接口 ${iface.id} class=0x%02X, bulk IN=0x%02X OUT=0x%02X".format(
             iface.interfaceClass, epIn!!.address, epOut!!.address))
-        // ★连接后主动清一次两端 STALL（上一次异常测试可能在相机侧留下 halt 残留），
-        // 并再等一小段时间让相机 PTP 状态机稳定。这一步对齐 libusb 的自动恢复行为。
-        clearStall(conn, epIn, "IN")
-        clearStall(conn, epOut, "OUT")
-        try { Thread.sleep(200) } catch (_: InterruptedException) {}
-        log("连接后已主动清 halt + 稳定 200ms")
     }
 
     fun close() {
@@ -227,50 +217,16 @@ class PtpClient(
         return tid
     }
 
-    /**
-     * 清除端点 STALL。★关键：Android 的 bulkTransfer 遇到 STALL 只会返回 -1，
-     * 不会像 libusb 那样自动恢复；必须显式 clearHalt，否则后续所有传输都死锁。
-     * 桌面版能成功正是依赖 libusb 的自动恢复，这是两端行为差异的根因。
-     */
-    private fun clearStall(conn: UsbDeviceConnection, ep: UsbEndpoint?, tag: String) {
-        if (ep == null) return
-        try {
-            // clearHalt() 是 Android 隐藏 API，编译不可用；改用标准 USB 控制传输：
-            // SET_FEATURE(ENDPOINT_HALT) —— bmRequestType=0x02 (OUT|Standard|Endpoint),
-            // bRequest=0x03, wValue=0x00 (ENDPOINT_HALT), wIndex=端点地址, wLength=0
-            // bmRequestType=0x02 (OUT | Standard | Endpoint), bRequest=0x03 (SET_FEATURE),
-            // wValue=0x00 (ENDPOINT_HALT), wIndex=端点地址, wLength=0 (空 buffer)
-            val ret = conn.controlTransfer(0x02, 0x03, 0x00, ep.address, ByteArray(0), 0, 3000)
-            log("  ⟳ clearHalt($tag, 0x%02X) controlTransfer=%d".format(ep.address, ret))
-        } catch (e: Exception) {
-            log("  ⟳ clearHalt($tag) 异常: ${e.message}")
-        }
-    }
-
     private fun writeRaw(data: ByteArray, what: String) {
         val conn = connection ?: throw PtpException("连接已关闭")
         val out = epOut ?: throw PtpException("缺少 bulk OUT 端点")
-        var lastN = 0
-        for (attempt in 1..3) {
-            var off = 0
-            var ok = true
-            while (off < data.size) {
-                val want = minOf(data.size - off, 16384)
-                val n = conn.bulkTransfer(out, data, off, want, timeoutMs)
-                if (n <= 0) {
-                    lastN = n
-                    log("  bulk OUT 第${attempt}次失败($n) @ $what")
-                    // 失败即清两端 STALL 再重试（对端可能在 IN 上 stall，也要一起清）
-                    clearStall(conn, out, "OUT")
-                    clearStall(conn, epIn, "IN")
-                    ok = false
-                    break
-                }
-                off += n
-            }
-            if (ok) return
+        var off = 0
+        while (off < data.size) {
+            val want = minOf(data.size - off, 16384)
+            val n = conn.bulkTransfer(out, data, off, want, timeoutMs)
+            if (n <= 0) throw PtpException("bulkTransfer OUT 失败($n) @ $what")
+            off += n
         }
-        throw PtpException("bulkTransfer OUT 失败($lastN) @ $what（已 clearHalt 重试3次）")
     }
 
     private fun readExact(size: Int, what: String): ByteArray {
@@ -278,25 +234,13 @@ class PtpClient(
         val inEp = epIn ?: throw PtpException("缺少 bulk IN 端点")
         val out = ByteArray(size)
         var off = 0
-        var lastN = 0
-        for (attempt in 1..3) {
-            var ok = true
-            while (off < size) {
-                val want = minOf(size - off, 16384)
-                val n = conn.bulkTransfer(inEp, out, off, want, timeoutMs)
-                if (n <= 0) {
-                    lastN = n
-                    log("  bulk IN 第${attempt}次失败($n) @ $what")
-                    clearStall(conn, inEp, "IN")
-                    clearStall(conn, epOut, "OUT")
-                    ok = false
-                    break
-                }
-                off += n
-            }
-            if (ok) return out
+        while (off < size) {
+            val want = minOf(size - off, 16384)
+            val n = conn.bulkTransfer(inEp, out, off, want, timeoutMs)
+            if (n <= 0) throw PtpException("bulkTransfer IN 超时/失败($n) @ $what")
+            off += n
         }
-        throw PtpException("bulkTransfer IN 失败($lastN) @ $what（已 clearHalt 重试3次）")
+        return out
     }
 
     private data class Container(val type: Int, val code: Int, val tid: Int, val payload: ByteArray)
