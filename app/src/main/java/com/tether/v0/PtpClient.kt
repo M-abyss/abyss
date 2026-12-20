@@ -31,6 +31,14 @@ class PtpClient(
     private var tid = 0
     val events = mutableListOf<Pair<Int, ByteArray>>()
 
+    // ★接收缓冲区：一次 bulk IN 读 16KB 存起来，readExact 从缓冲里取。
+    // 原实现每次只向端点要 12 字节（容器头），若相机把「头 + 数据」合成一个包返回，
+    // 多余字节的去向不可控且无法观测。缓冲化后可准确知道每笔事务从设备读到了多少字节，
+    // 这正是 11:57 日志缺失的关键诊断信息（当时只看到「IN 超时」，不知道读到了几字节）。
+    private val inBuf = ByteArray(16384)
+    private var inBufPos = 0
+    private var inBufLen = 0
+
     // ---- 常量 ----
     companion object {
         const val TYPE_COMMAND = 0x0001
@@ -128,14 +136,14 @@ class PtpClient(
     )
 
     // ---- 生命周期 ----
-    fun open() {
+    fun open(dev: UsbDevice = device) {
         // 关键修复：遍历【所有配置】找含 Still Image Capture (class 6) 接口的配置。
         // 旧实现用 device.getInterface()（扁平化所有配置的接口），可能选到未激活配置里的接口，
         // 导致 bulkTransfer OUT 超时返回 -1。桌面版 ptp_core.py 显式 set_configuration，这里对齐。
         var targetConfig: UsbConfiguration? = null
         var iface: UsbInterface? = null
-        for (ci in 0 until device.configurationCount) {
-            val cfg = device.getConfiguration(ci)
+        for (ci in 0 until dev.configurationCount) {
+            val cfg = dev.getConfiguration(ci)
             for (ii in 0 until cfg.interfaceCount) {
                 val candidate = cfg.getInterface(ii)
                 if (candidate.interfaceClass == UsbConstants.USB_CLASS_STILL_IMAGE) {
@@ -148,8 +156,8 @@ class PtpClient(
         }
         if (iface == null) {
             // 回退：找有 bulk IN+OUT 的接口的配置
-            for (ci in 0 until device.configurationCount) {
-                val cfg = device.getConfiguration(ci)
+            for (ci in 0 until dev.configurationCount) {
+                val cfg = dev.getConfiguration(ci)
                 for (ii in 0 until cfg.interfaceCount) {
                     val candidate = cfg.getInterface(ii)
                     var hasIn = false; var hasOut = false
@@ -170,15 +178,28 @@ class PtpClient(
         }
         if (iface == null) throw PtpException("未找到 PTP 接口（Still Image / bulk IN+OUT）")
 
-        val conn = manager.openDevice(device)
+        val conn = manager.openDevice(dev)
             ?: throw PtpException("openDevice 失败：请检查 USB 权限是否已授予")
         connection = conn
 
-        // 对齐桌面端 set_configuration：确保激活的是含 PTP 接口的配置（根因修复）。
-        // 注意：setConfiguration 会重置已声明接口，所以必须在 claimInterface 之前调用。
+        // 诊断：读当前生效配置 + 配置描述符里的 bMaxPower / 供电属性。
+        // bMaxPower 直接回答「是不是供电不足」——这是有线联机最常见的物理层根因。
+        dumpDescriptors(conn)
+
+        // 对齐桌面端 set_configuration：确保激活的是含 PTP 接口的配置。
+        // ★关键修正：Android 的 setConfiguration 即使目标配置已生效也会下发 SET_CONFIGURATION，
+        // 这会复位设备端点并可能直接打断相机端 PTP 会话——正是「首次 OUT 成功、自愈重连后 OUT 也超时」
+        // 的成因。所以先读当前生效配置，只有确实不一致才切换。
         if (targetConfig != null) {
-            val ok = conn.setConfiguration(targetConfig)
-            log("setConfiguration(id=${targetConfig!!.id})=$ok")
+            val active = readActiveConfiguration(conn)
+            if (active == targetConfig!!.id) {
+                log("当前配置已生效(id=$active)，跳过 setConfiguration（避免复位设备打断会话）")
+            } else {
+                val ok = conn.setConfiguration(targetConfig)
+                log("setConfiguration(id=${targetConfig!!.id})=$ok（原生效配置=$active）")
+                // 切换配置会复位端点，稍等设备重新就绪
+                Thread.sleep(300)
+            }
         }
 
         for (j in 0 until iface.endpointCount) {
@@ -198,6 +219,60 @@ class PtpClient(
         log("接口 ${iface.id} class=0x%02X, bulk IN=0x%02X OUT=0x%02X, INT IN=%s".format(
             iface.interfaceClass, epIn!!.address, epOut!!.address,
             if (epInterrupt != null) "0x%02X".format(epInterrupt!!.address) else "无"))
+
+        // 排空陈旧数据：此时尚未发送任何命令，IN 上若有数据必然是上一轮残留，
+        // 不排空会被第一笔事务当成响应头解析，造成「读到了字节但解析失败」或错位。
+        inBufPos = 0
+        inBufLen = 0
+        try {
+            val junk = ByteArray(16384)
+            var drained = 0
+            for (i in 0 until 4) {
+                val n = conn.bulkTransfer(epIn, junk, 0, junk.size, 120)
+                if (n <= 0) break
+                drained += n
+            }
+            log("  排空残留数据: ${drained}B")
+        } catch (_: Exception) {}
+        // 给设备一点就绪时间（相机端 USB 状态机在枚举后需要短暂稳定）
+        Thread.sleep(300)
+    }
+
+    /** GET_CONFIGURATION(0x08) 读当前生效的配置值；失败返回 -1。 */
+    private fun readActiveConfiguration(conn: UsbDeviceConnection): Int {
+        return try {
+            val buf = ByteArray(1)
+            val n = conn.controlTransfer(0x80, 0x08, 0, 0, buf, buf.size, 1000)
+            if (n == 1) buf[0].toInt() and 0xFF else -1
+        } catch (_: Exception) { -1 }
+    }
+
+    /**
+     * 读设备/配置描述符，打印供电相关字段。
+     * 配置描述符 offset 8 = bMaxPower（单位 2mA），offset 7 = bmAttributes（bit6=自供电）。
+     * 这是判断「手机 OTG 供电是否够」的硬证据——桌面端能通说明相机需求在 PC 供电范围内，
+     * 手机若只能给 500mA 而相机要 896mA，就会表现为设备沉默 / 零数据。
+     */
+    private fun dumpDescriptors(conn: UsbDeviceConnection) {
+        try {
+            val raw = ByteArray(255)
+            // GET_DESCRIPTOR(0x06) type=CONFIGURATION(0x02) index=0
+            val n = conn.controlTransfer(0x80, 0x06, (0x02 shl 8) or 0, 0, raw, raw.size, 1000)
+            if (n < 9) {
+                log("  描述符读取失败(n=$n)，无法确认供电参数")
+                return
+            }
+            val attrs = raw[7].toInt() and 0xFF
+            val maxPower = (raw[8].toInt() and 0xFF) * 2
+            val selfPowered = (attrs and 0x40) != 0
+            val remoteWake = (attrs and 0x20) != 0
+            log("  配置描述符: bMaxPower=${maxPower}mA, 自供电=$selfPowered, 远程唤醒=$remoteWake")
+            if (maxPower >= 500) {
+                log("  ⚠ 相机声明需要 ${maxPower}mA，手机 OTG 若供电不足会沉默/掉线 → 建议带供电 Hub")
+            }
+        } catch (e: Exception) {
+            log("  描述符读取异常: ${e.message}")
+        }
     }
 
     fun close() {
@@ -215,6 +290,8 @@ class PtpClient(
         epIn = null
         epOut = null
         epInterrupt = null
+        inBufPos = 0
+        inBufLen = 0
         tid = 0
     }
 
@@ -241,16 +318,32 @@ class PtpClient(
         }
     }
 
-    private fun readExact(size: Int, what: String): ByteArray {
+    /** 向 bulk IN 要一批数据进缓冲区；返回实际读到的字节数（<=0 视为失败）。 */
+    private fun fillInBuf(what: String): Int {
         val conn = connection ?: throw PtpException("连接已关闭")
         val inEp = epIn ?: throw PtpException("缺少 bulk IN 端点")
+        val t0 = System.currentTimeMillis()
+        val n = conn.bulkTransfer(inEp, inBuf, 0, inBuf.size, timeoutMs)
+        val dt = System.currentTimeMillis() - t0
+        inBufPos = 0
+        inBufLen = if (n > 0) n else 0
+        // 诊断关键：区分「立即 -1」(端点 STALL/主机侧状态) 与「10s 超时」(设备完全沉默)
+        log("    bulk IN @$what 请求${inBuf.size}B 实读${n}B 耗时${dt}ms")
+        return n
+    }
+
+    private fun readExact(size: Int, what: String): ByteArray {
         val out = ByteArray(size)
         var off = 0
         while (off < size) {
-            val want = minOf(size - off, 16384)
-            val n = conn.bulkTransfer(inEp, out, off, want, timeoutMs)
-            if (n <= 0) throw PtpException("bulkTransfer IN 超时/失败($n) @ $what")
-            off += n
+            if (inBufPos >= inBufLen) {
+                val n = fillInBuf(what)
+                if (n <= 0) throw PtpException("bulkTransfer IN 超时/失败($n) @ $what")
+            }
+            val take = minOf(size - off, inBufLen - inBufPos)
+            System.arraycopy(inBuf, inBufPos, out, off, take)
+            inBufPos += take
+            off += take
         }
         return out
     }
@@ -317,6 +410,9 @@ class PtpClient(
                 if (attempt > 1) {
                     log("  ⟳ $label 第 2 次尝试：先读走中断事件(0x83)后重发命令...")
                     pollInterruptEvents()
+                    // 清空接收缓冲：上一笔失败可能留下残留字节，不清会被当成新响应头解析
+                    inBufPos = 0
+                    inBufLen = 0
                     Thread.sleep(200)
                 }
                 log("→ $label(${p.joinToString { "0x%X".format(it) }}) tid=$txId")
@@ -436,9 +532,18 @@ class PtpClient(
             val buf = ByteArray(total)
             var off = 0
             while (off < total) {
+                // 先消费缓冲区里已有的字节（readExact 读头时可能多读了后续数据）
+                if (inBufPos < inBufLen) {
+                    val take = minOf(total - off, inBufLen - inBufPos)
+                    System.arraycopy(inBuf, inBufPos, buf, off, take)
+                    inBufPos += take
+                    off += take
+                    onProgress(off, total)
+                    continue
+                }
                 val want = minOf(total - off, 16384)
                 val n = conn.bulkTransfer(epIn, buf, off, want, timeoutMs)
-                if (n <= 0) throw PtpException("GetObject 下载中断")
+                if (n <= 0) throw PtpException("GetObject 下载中断($n) @ ${off}/${total}")
                 off += n
                 onProgress(off, total)
             }
